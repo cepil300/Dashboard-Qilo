@@ -1359,7 +1359,11 @@ export function DashboardPage({
           jenisAktivitas: 'WASTE',
           keterangan: `Waste ${namaItem}: ${wasteKeterangan.trim() || 'Barang rusak/terbuang'}`,
         });
-      } else if (wasteDeductStock && selectedMenu && selectedMenu.is_produk_jadi) {
+      } else if (
+        wasteDeductStock &&
+        selectedMenu &&
+        (selectedMenu.is_produk_jadi || selectedMenu.pakai_resep === false)
+      ) {
         await sesuaikanStokMenu({
           userId,
           menuId: selectedMenu.id,

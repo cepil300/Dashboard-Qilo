@@ -23,6 +23,8 @@ import {
   generateCloudId,
   generateLocalId,
   getErrorMessage,
+  getMenuLowStockThreshold,
+  isMenuAvailable,
   sesuaikanStokMenu,
   updateRecordExact,
   type AddOn,
@@ -76,6 +78,8 @@ interface MenuFormState {
   hpp: string;
   is_produk_jadi: boolean;
   stok_langsung: string;
+  stok_minimum: string;
+  is_available: boolean;
 }
 
 const EMPTY_FORM: MenuFormState = {
@@ -88,6 +92,8 @@ const EMPTY_FORM: MenuFormState = {
   hpp: '',
   is_produk_jadi: false,
   stok_langsung: '0',
+  stok_minimum: '5',
+  is_available: true,
 };
 
 interface RecipeDraftRow {
@@ -210,6 +216,7 @@ export function MenuPage({
   const [quickAddonHarga, setQuickAddonHarga] = useState('');
   const [savingQuickAddon, setSavingQuickAddon] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [togglingMenuId, setTogglingMenuId] = useState<string | null>(null);
 
   // Category CRUD Modal
   const [categoryModalOpen, setCategoryModalOpen] = useState(false);
@@ -261,16 +268,23 @@ export function MenuPage({
 
   const filteredMenus = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return menus.filter((m) => {
-      if (selectedCategory !== 'ALL' && (m.kategori || '').trim() !== selectedCategory) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        (m.nama || '').toLowerCase().includes(q) ||
-        (m.kategori || '').toLowerCase().includes(q)
-      );
-    });
+    return menus
+      .filter((m) => {
+        if (selectedCategory !== 'ALL' && (m.kategori || '').trim() !== selectedCategory) {
+          return false;
+        }
+        if (!q) return true;
+        return (
+          (m.nama || '').toLowerCase().includes(q) ||
+          (m.kategori || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const aActive = isMenuAvailable(a);
+        const bActive = isMenuAvailable(b);
+        if (aActive !== bActive) return aActive ? -1 : 1;
+        return (a.nama || '').localeCompare(b.nama || '', 'id-ID');
+      });
   }, [menus, searchQuery, selectedCategory]);
 
   const negativeStockMenus = useMemo(
@@ -302,6 +316,8 @@ export function MenuPage({
       hpp: String(menu.hpp ?? 0),
       is_produk_jadi: Boolean(menu.is_produk_jadi),
       stok_langsung: String(menu.stok_langsung ?? 0),
+      stok_minimum: String(getMenuLowStockThreshold(menu)),
+      is_available: isMenuAvailable(menu),
     });
 
     const existingRecipes = getRecipesForMenu(menu, resepMenu);
@@ -437,6 +453,13 @@ export function MenuPage({
     const parsedStok = Number(form.stok_langsung);
     const stokLangsung =
       form.is_produk_jadi && Number.isFinite(parsedStok) ? parsedStok : 0;
+    const parsedStokMin = Number(form.stok_minimum);
+    const stokMinimum =
+      form.is_produk_jadi && Number.isFinite(parsedStokMin) && parsedStokMin >= 0
+        ? parsedStokMin
+        : form.is_produk_jadi
+          ? 5
+          : null;
 
     if (!nama) {
       onNotify('error', 'Nama menu tidak boleh kosong.');
@@ -490,6 +513,9 @@ export function MenuPage({
           pakai_resep: !form.is_produk_jadi,
           has_add_on: hasAddOn,
           is_produk_jadi: form.is_produk_jadi,
+          stok_minimum: stokMinimum,
+          is_available: form.is_available,
+          aktif: form.is_available,
           updated_at: nowIso,
         };
 
@@ -505,7 +531,8 @@ export function MenuPage({
             local_id: existingMenu?.local_id ?? form.local_id,
           },
           userId,
-          updatePayload
+          updatePayload,
+          { aliasOverrides: { is_available: 'aktif', stok_minimum: 'min_stok' } }
         );
 
         targetId = String(updatedRow.id || form.id);
@@ -543,9 +570,15 @@ export function MenuPage({
             has_add_on: hasAddOn,
             is_produk_jadi: form.is_produk_jadi,
             stok_langsung: stokLangsung,
+            stok_minimum: stokMinimum,
+            is_available: form.is_available,
+            aktif: form.is_available,
             updated_at: nowIso,
           },
-          { returning: true }
+          {
+            returning: true,
+            aliasOverrides: { is_available: 'aktif', stok_minimum: 'min_stok' },
+          }
         );
         if (insertedRows[0]?.id) {
           targetId = String(insertedRows[0].id);
@@ -656,6 +689,39 @@ export function MenuPage({
       onNotify('error', getErrorMessage(err, 'Gagal menyimpan data menu.'));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleMenuAvailability = async (menu: MenuItem) => {
+    const nextAvailable = !isMenuAvailable(menu);
+    setTogglingMenuId(menu.id);
+    try {
+      await updateRecordExact(
+        'menus',
+        {
+          id: menu.id,
+          cloud_id: menu.cloud_id ?? null,
+          local_id: menu.local_id ?? null,
+        },
+        userId,
+        {
+          is_available: nextAvailable,
+          aktif: nextAvailable,
+          updated_at: new Date().toISOString(),
+        },
+        { aliasOverrides: { is_available: 'aktif' } }
+      );
+      await onRefresh();
+      onNotify(
+        'success',
+        nextAvailable
+          ? `Menu "${menu.nama}" diaktifkan dan tersedia untuk dijual.`
+          : `Menu "${menu.nama}" dinonaktifkan (tidak dijual).`
+      );
+    } catch (err: unknown) {
+      onNotify('error', getErrorMessage(err, 'Gagal mengubah status aktif menu.'));
+    } finally {
+      setTogglingMenuId(null);
     }
   };
 
@@ -1101,6 +1167,7 @@ export function MenuPage({
                 <th className="py-3.5 px-4 text-right whitespace-nowrap">Harga Jual</th>
                 <th className="py-3.5 px-4 text-right whitespace-nowrap">HPP / Modal</th>
                 <th className="py-3.5 px-4 text-right whitespace-nowrap">Margin</th>
+                <th className="py-3.5 px-4 whitespace-nowrap">Status</th>
                 <th className="py-3.5 px-4 whitespace-nowrap">Ketersediaan &amp; Stok</th>
                 <th className="py-3.5 px-5 text-right whitespace-nowrap">Aksi</th>
               </tr>
@@ -1114,13 +1181,14 @@ export function MenuPage({
                     <td className="py-3.5 px-4"><div className="h-4 w-20 bg-[#E4EDF5] rounded ml-auto" /></td>
                     <td className="py-3.5 px-4"><div className="h-4 w-20 bg-[#E4EDF5] rounded ml-auto" /></td>
                     <td className="py-3.5 px-4"><div className="h-4 w-24 bg-[#E4EDF5] rounded ml-auto" /></td>
+                    <td className="py-3.5 px-4"><div className="h-5 w-20 bg-[#E4EDF5] rounded" /></td>
                     <td className="py-3.5 px-4"><div className="h-4 w-28 bg-[#E4EDF5] rounded" /></td>
                     <td className="py-3.5 px-5"><div className="h-7 w-20 bg-[#E4EDF5] rounded ml-auto" /></td>
                   </tr>
                 ))
               ) : filteredMenus.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-14 px-6 text-center">
+                  <td colSpan={8} className="py-14 px-6 text-center">
                     <Coffee className="w-9 h-9 text-[#00A2E8]/60 mx-auto mb-2.5" />
                     <p className="text-sm font-semibold text-[#0F172A]">
                       {menus.length === 0 ? 'Belum ada menu terdaftar' : 'Menu tidak ditemukan'}
@@ -1162,16 +1230,35 @@ export function MenuPage({
                         ref.menu_local_id === menu.local_id)
                   ).length;
 
+                  const retailThreshold = getMenuLowStockThreshold(menu);
                   const isEmpty = availability.hasStockLimit && availability.rawStock <= 0;
                   const isThin =
                     availability.hasStockLimit &&
                     availability.rawStock > 0 &&
-                    availability.stokAktual <= 5;
+                    (availability.isRacikan
+                      ? availability.stokAktual <= 5
+                      : availability.rawStock <= retailThreshold);
+                  const menuActive = isMenuAvailable(menu);
+                  const isToggling = togglingMenuId === menu.id;
 
                   return (
-                    <tr key={menu.id} className="hover:bg-[#F4F8FB] transition-colors">
-                      <td className="py-3.5 px-5 font-semibold text-[#0F172A] whitespace-nowrap">
-                        <span>{menu.nama}</span>
+                    <tr
+                      key={menu.id}
+                      className={`transition-colors ${
+                        menuActive
+                          ? 'hover:bg-[#F4F8FB]'
+                          : 'bg-[#F8FAFC]/85 text-[#64748B] hover:bg-[#F1F5F9]'
+                      }`}
+                    >
+                      <td className="py-3.5 px-5 font-semibold whitespace-nowrap">
+                        <span className={menuActive ? 'text-[#0F172A]' : 'text-[#64748B] line-through'}>
+                          {menu.nama}
+                        </span>
+                        {!menuActive && (
+                          <span className="ml-2 px-1.5 py-0.5 text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 rounded">
+                            Nonaktif
+                          </span>
+                        )}
                         {addonCount > 0 && (
                           <span className="ml-2 px-1.5 py-0.5 text-[11px] font-medium bg-[#E8F7FE] text-[#0077AD] border border-[#CBEAF9] rounded">
                             +{addonCount} add-on
@@ -1202,6 +1289,36 @@ export function MenuPage({
                           ({marginPct.toFixed(0)}%)
                         </span>
                       </td>
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={menuActive}
+                          aria-label={`Ubah status aktif menu ${menu.nama}`}
+                          disabled={isToggling}
+                          onClick={() => handleToggleMenuAvailability(menu)}
+                          className="inline-flex items-center gap-2 group disabled:opacity-60"
+                        >
+                          <span
+                            className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors ${
+                              menuActive ? 'bg-[#00A2E8]' : 'bg-[#CBD5E1]'
+                            }`}
+                          >
+                            <span
+                              className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
+                                menuActive ? 'translate-x-4' : 'translate-x-0'
+                              }`}
+                            />
+                          </span>
+                          <span
+                            className={`text-xs font-semibold ${
+                              menuActive ? 'text-emerald-700' : 'text-slate-500'
+                            }`}
+                          >
+                            {isToggling ? 'Menyimpan...' : menuActive ? 'Aktif' : 'Nonaktif'}
+                          </span>
+                        </button>
+                      </td>
                       <td className="py-3.5 px-4 whitespace-nowrap text-xs">
                         {!availability.isRacikan ? (
                           <div className="space-y-1">
@@ -1218,12 +1335,15 @@ export function MenuPage({
                                 {isEmpty ? 'Habis' : isThin ? 'Stok Menipis' : 'Tersedia'}
                               </span>
                               <span className="text-[#0F172A] font-medium">
-                                Produk Jadi ·{' '}
+                                Produk Retail ·{' '}
                                 <span className="font-mono font-semibold text-[#0077AD]">
                                   {formatNumber(availability.rawStock)} pcs
                                 </span>
                               </span>
                             </div>
+                            <span className="text-[11px] text-[#64748B] block">
+                              Batas stok menipis: &le; {formatNumber(retailThreshold)} pcs
+                            </span>
                           </div>
                         ) : availability.hasRecipe ? (
                           <div className="space-y-1">
@@ -1356,12 +1476,46 @@ export function MenuPage({
                   </datalist>
                 </div>
 
+                {/* Toggle Status Aktif / Dijual */}
+                <div className="pt-2 border-t border-[#E6EEF5]">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <span className="text-sm font-semibold text-[#0F172A] block">
+                        Status Menu Aktif / Dijual
+                      </span>
+                      <span className="text-xs text-[#64748B]">
+                        {form.is_available
+                          ? 'Aktif: Menu tampil dan dapat dipesan di kasir maupun Menu Online.'
+                          : 'Nonaktif: Menu disembunyikan dari Menu Online dan ditandai tidak dijual.'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={form.is_available}
+                      aria-label="Status Menu Aktif / Dijual"
+                      onClick={() =>
+                        setForm((f) => ({ ...f, is_available: !f.is_available }))
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00A2E8] ${
+                        form.is_available ? 'bg-[#00A2E8]' : 'bg-[#CBD5E1]'
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
+                          form.is_available ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
                 {/* Toggle Produk Jadi / Produk Racikan */}
                 <div className="pt-2 border-t border-[#E6EEF5]">
                   <div className="flex items-center justify-between gap-4">
                     <div>
                       <span className="text-sm font-semibold text-[#0F172A] block">
-                        Produk Jadi / Tanpa Racikan
+                        Produk Retail
                       </span>
                       <span className="text-xs text-[#64748B]">
                         {form.is_produk_jadi
@@ -1580,27 +1734,54 @@ export function MenuPage({
                 </div>
 
                 {form.is_produk_jadi ? (
-                  <div>
-                    <label
-                      htmlFor="menu-stok"
-                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                    >
-                      Stok Langsung (Pcs)
-                    </label>
-                    <input
-                      id="menu-stok"
-                      type="number"
-                      step="any"
-                      required
-                      value={form.stok_langsung}
-                      onChange={(e) =>
-                        setForm((f) => ({ ...f, stok_langsung: e.target.value }))
-                      }
-                      placeholder="0"
-                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                    />
-                    <p className="text-[11px] text-[#64748B] mt-1">
-                      Untuk restock kulakan atau stock opname rutin, gunakan tab <span className="font-semibold text-[#0077AD]">Stok &amp; Bahan Baku</span>.
+                  <div className="space-y-1.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label
+                          htmlFor="menu-stok"
+                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                        >
+                          Stok Langsung (Pcs)
+                        </label>
+                        <input
+                          id="menu-stok"
+                          type="number"
+                          step="any"
+                          required
+                          value={form.stok_langsung}
+                          onChange={(e) =>
+                            setForm((f) => ({ ...f, stok_langsung: e.target.value }))
+                          }
+                          placeholder="0"
+                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="menu-stok-minimum"
+                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                        >
+                          Batas Trigger Stok Menipis (Pcs)
+                        </label>
+                        <input
+                          id="menu-stok-minimum"
+                          type="number"
+                          min="0"
+                          step="any"
+                          required
+                          value={form.stok_minimum}
+                          onChange={(e) =>
+                            setForm((f) => ({ ...f, stok_minimum: e.target.value }))
+                          }
+                          placeholder="5"
+                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                        />
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-[#64748B]">
+                      Status &ldquo;Stok Menipis&rdquo; aktif saat stok &le; batas trigger. Untuk restock kulakan atau stock opname rutin, gunakan tab{' '}
+                      <span className="font-semibold text-[#0077AD]">Stok &amp; Bahan Baku</span>.
                     </p>
                   </div>
                 ) : (

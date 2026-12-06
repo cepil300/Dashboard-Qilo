@@ -15,6 +15,7 @@ import {
 import {
   adaptiveMutate,
   getErrorMessage,
+  isMenuAvailable,
   normalizeBahanBakuFields,
   supabase,
   type AddOn,
@@ -108,13 +109,22 @@ const normalizeMenuItem = (m: MenuItem, cats: Kategori[]): MenuItem => {
       ? cats.find((k) => k.local_id === m.kategori_local_id)?.nama
       : undefined) ||
     'Umum';
+  const resolvedAvailable = isMenuAvailable(m);
+  const rawMinStock = m.stok_minimum ?? m.min_stok;
+  const parsedMinStock =
+    rawMinStock !== undefined && rawMinStock !== null && Number.isFinite(Number(rawMinStock))
+      ? Math.max(0, Number(rawMinStock))
+      : null;
   return {
     ...m,
     kategori: catName,
     hpp: Number(m.hpp ?? m.harga_modal ?? 0),
     stok_langsung: Number(m.stok_langsung ?? m.stok ?? 0),
+    stok_minimum: parsedMinStock,
     is_produk_jadi: m.is_produk_jadi ?? m.pakai_resep === false,
     has_add_on: m.has_add_on ?? undefined,
+    is_available: resolvedAvailable,
+    aktif: m.aktif ?? resolvedAvailable,
   };
 };
 

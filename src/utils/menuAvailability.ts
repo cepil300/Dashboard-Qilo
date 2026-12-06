@@ -1,5 +1,6 @@
 import {
   getExplicitOrderNumber,
+  isMenuAvailable,
   type AddOn,
   type BahanBaku,
   type Kategori,
@@ -178,6 +179,7 @@ export function computeMenuAvailability(
   resepMenu: ResepMenu[],
   bahanBaku: AvailabilityBahanInput[]
 ): MenuAvailabilityInfo {
+  const isMenuActive = isMenuAvailable(menu);
   const isProdukJadi =
     typeof menu.is_produk_jadi === 'boolean'
       ? menu.is_produk_jadi
@@ -186,11 +188,13 @@ export function computeMenuAvailability(
   if (isProdukJadi) {
     const rawStock = Number(menu.stok_langsung ?? menu.stok ?? 0);
     const stokAktual = Math.max(0, Math.floor(rawStock));
-    const maxOnlineQty = Math.max(0, Math.floor(stokAktual) - ONLINE_BUFFER_STOCK);
-    const isAvailableOnline = maxOnlineQty > 0;
+    const maxOnlineQty = isMenuActive
+      ? Math.max(0, Math.floor(stokAktual) - ONLINE_BUFFER_STOCK)
+      : 0;
+    const isAvailableOnline = isMenuActive && maxOnlineQty > 0;
     return {
       isRacikan: false,
-      isAvailable: stokAktual > 0,
+      isAvailable: isMenuActive && stokAktual > 0,
       isAvailableOnline,
       stokAktual,
       rawStock: Number.isFinite(rawStock) ? rawStock : 0,
@@ -208,11 +212,11 @@ export function computeMenuAvailability(
   if (linkedRecipes.length === 0) {
     return {
       isRacikan: true,
-      isAvailable: true,
-      isAvailableOnline: true,
+      isAvailable: isMenuActive,
+      isAvailableOnline: isMenuActive,
       stokAktual: 9999,
       rawStock: 9999,
-      maxOnlineQty: 9999,
+      maxOnlineQty: isMenuActive ? 9999 : 0,
       availablePortions: 9999,
       hasRecipe: false,
       hasStockLimit: false,
@@ -255,11 +259,11 @@ export function computeMenuAvailability(
   if (!matchedAny || aggregated.size === 0) {
     return {
       isRacikan: true,
-      isAvailable: true,
-      isAvailableOnline: true,
+      isAvailable: isMenuActive,
+      isAvailableOnline: isMenuActive,
       stokAktual: 9999,
       rawStock: 9999,
-      maxOnlineQty: 9999,
+      maxOnlineQty: isMenuActive ? 9999 : 0,
       availablePortions: 9999,
       hasRecipe: false,
       hasStockLimit: false,
@@ -285,11 +289,13 @@ export function computeMenuAvailability(
   }
 
   const stokAktual = Number.isFinite(minPortions) ? Math.max(0, Math.floor(minPortions)) : 0;
-  const maxOnlineQty = Math.max(0, Math.floor(stokAktual) - ONLINE_BUFFER_STOCK);
-  const isAvailableOnline = maxOnlineQty > 0;
+  const maxOnlineQty = isMenuActive
+    ? Math.max(0, Math.floor(stokAktual) - ONLINE_BUFFER_STOCK)
+    : 0;
+  const isAvailableOnline = isMenuActive && maxOnlineQty > 0;
   return {
     isRacikan: true,
-    isAvailable: stokAktual > 0,
+    isAvailable: isMenuActive && stokAktual > 0,
     isAvailableOnline,
     stokAktual,
     rawStock: stokAktual,
@@ -426,6 +432,12 @@ export function validateCartAgainstBufferStock(
   }
 
   for (const { menu, totalQty } of qtyByMenu.values()) {
+    if (!isMenuAvailable(menu)) {
+      return {
+        valid: false,
+        errorMessage: `Menu "${menu.nama}" sedang tidak tersedia untuk pemesanan online.`,
+      };
+    }
     const avail = computeMenuAvailability(menu, resepMenu, bahanBaku);
     if (!avail.hasStockLimit) continue;
     if (!avail.isAvailableOnline || avail.maxOnlineQty <= 0) {
@@ -571,7 +583,7 @@ export async function encodeCatalogSnapshot(input: {
   resepMenu: ResepMenu[];
   bahanBaku: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[];
 }): Promise<string> {
-  const activeMenus = input.menus.filter((m) => m.aktif !== false);
+  const activeMenus = input.menus.filter((m) => isMenuAvailable(m));
   const activeAddOns = input.addOns.filter((ao) => ao.aktif !== false);
 
   const catList: string[] = [];
@@ -731,6 +743,7 @@ export async function decodeCatalogSnapshot(
         stok_langsung: resolvedStock,
         stok: resolvedStock,
         aktif: true,
+        is_available: true,
         updated_at: null,
       });
 
@@ -814,12 +827,13 @@ BEGIN
       'pakai_resep', m.pakai_resep,
       'has_add_on', m.has_add_on,
       'stok', m.stok,
-      'aktif', m.aktif
+      'aktif', m.aktif,
+      'is_available', m.is_available
     ) ORDER BY m.nama
   ), '[]'::jsonb)
   INTO v_menus
   FROM public.menus m
-  WHERE m.user_id = p_user_id AND COALESCE(m.aktif, true) = true;
+  WHERE m.user_id = p_user_id AND COALESCE(m.is_available, true) = true AND COALESCE(m.aktif, true) = true;
 
   SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY a.nama), '[]'::jsonb)
   INTO v_add_ons

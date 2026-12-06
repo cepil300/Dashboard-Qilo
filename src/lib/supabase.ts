@@ -172,8 +172,33 @@ export interface MenuItem {
   is_produk_jadi: boolean;
   stok_langsung: number;
   stok?: number | null;
+  stok_minimum?: number | null;
+  min_stok?: number | null;
   aktif?: boolean | null;
+  is_available?: boolean | null;
   updated_at: string | null;
+}
+
+export const DEFAULT_RETAIL_LOW_STOCK_THRESHOLD = 5;
+
+export function getMenuLowStockThreshold(
+  menu: Pick<MenuItem, 'stok_minimum' | 'min_stok'> | null | undefined
+): number {
+  const raw = menu?.stok_minimum ?? menu?.min_stok;
+  if (raw === undefined || raw === null) {
+    return DEFAULT_RETAIL_LOW_STOCK_THRESHOLD;
+  }
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  return DEFAULT_RETAIL_LOW_STOCK_THRESHOLD;
+}
+
+export function isMenuAvailable(
+  menu: Pick<MenuItem, 'is_available' | 'aktif'> | null | undefined
+): boolean {
+  if (!menu) return false;
+  if (typeof menu.is_available === 'boolean') return menu.is_available;
+  return menu.aktif !== false;
 }
 
 export interface BahanBaku {
@@ -515,6 +540,7 @@ export interface WasteLog {
   cloud_id?: string | null;
   local_id?: number | null;
   user_id: string;
+  item_id?: string | number | null;
   bahan_id?: string | null;
   bahan_local_id?: number | null;
   bahan_baku_local_id?: number | null;
@@ -551,6 +577,7 @@ const COLUMN_ALIAS_MAP: Record<string, string> = {
   harga_modal_satuan: 'harga_beli_per_satuan',
   hpp: 'harga_modal',
   stok_langsung: 'stok',
+  stok_minimum: 'min_stok',
   pin_owner: 'owner_pin',
   perubahan: 'jumlah_perubahan',
   keterangan: 'catatan',
@@ -663,7 +690,7 @@ export async function adaptiveMutate(
         let recovered = false;
         for (const [key, val] of Object.entries(working)) {
           if (typeof val === 'string' && val === badLiteral) {
-            const digitsMatch = val.match(/^-?\d+(?:\.\d+)?/);
+            const digitsMatch = val.match(/^-?\d+(?:\.\d+)?$/);
             if (digitsMatch) {
               working[key] = Math.round(Number(digitsMatch[0]));
               recovered = true;
@@ -1191,40 +1218,62 @@ export async function catatWasteLog(params: {
   const waktu = params.waktu ?? Date.now();
   const nowIso = new Date().toISOString();
 
-  await adaptiveMutate(
-    'insert',
-    'waste_log',
-    {
-      id: cloudId,
-      cloud_id: cloudId,
-      local_id: localId,
-      user_id: params.userId,
-      ...(params.bahanId ? { bahan_id: params.bahanId } : {}),
-      ...(params.bahanLocalId ? { bahan_local_id: params.bahanLocalId } : {}),
-      ...(params.menuId ? { menu_id: params.menuId } : {}),
-      ...(params.menuLocalId ? { menu_local_id: params.menuLocalId } : {}),
-      nama_item: params.namaItem.trim(),
-      satuan: params.satuan.trim() || 'pcs',
-      jumlah: params.jumlah,
-      total_kerugian: Math.max(0, Math.round(params.totalKerugian)),
-      keterangan: params.keterangan?.trim() || 'Pencatatan waste dari Web Backoffice',
-      oleh: params.oleh ?? 'Owner (Backoffice)',
-      waktu,
-      updated_at: nowIso,
+  const resolvedStringItemId = params.bahanId || params.menuId || cloudId;
+  const resolvedNumericItemId = params.bahanLocalId ?? params.menuLocalId ?? localId;
+
+  const buildPayload = (itemId: string | number) => ({
+    id: cloudId,
+    cloud_id: cloudId,
+    local_id: localId,
+    user_id: params.userId,
+    item_id: itemId,
+    ...(params.bahanId ? { bahan_id: params.bahanId } : {}),
+    ...(params.bahanLocalId ? { bahan_local_id: params.bahanLocalId } : {}),
+    ...(params.menuId ? { menu_id: params.menuId } : {}),
+    ...(params.menuLocalId ? { menu_local_id: params.menuLocalId } : {}),
+    nama_item: params.namaItem.trim(),
+    satuan: params.satuan.trim() || 'pcs',
+    jumlah: params.jumlah,
+    total_kerugian: Math.max(0, Math.round(params.totalKerugian)),
+    keterangan: params.keterangan?.trim() || 'Pencatatan waste dari Web Backoffice',
+    oleh: params.oleh ?? 'Owner (Backoffice)',
+    waktu,
+    updated_at: nowIso,
+  });
+
+  const mutateOpts = {
+    aliasOverrides: {
+      jumlah: 'qty',
+      total_kerugian: 'nilai_kerugian',
+      nilai_kerugian: 'estimasi_kerugian',
+      waktu: 'tanggal',
+      keterangan: 'alasan',
+      alasan: 'catatan',
+      bahan_local_id: 'bahan_baku_local_id',
+      oleh: 'nama_kasir',
     },
-    {
-      aliasOverrides: {
-        jumlah: 'qty',
-        total_kerugian: 'nilai_kerugian',
-        nilai_kerugian: 'estimasi_kerugian',
-        waktu: 'tanggal',
-        keterangan: 'alasan',
-        alasan: 'catatan',
-        bahan_local_id: 'bahan_baku_local_id',
-        oleh: 'nama_kasir',
-      },
+  };
+
+  try {
+    await adaptiveMutate('insert', 'waste_log', buildPayload(resolvedStringItemId), mutateOpts);
+  } catch (err: unknown) {
+    const pgErr = err as { code?: string; message?: string } | null;
+    const msg = (pgErr?.message || '').toLowerCase();
+    if (
+      pgErr?.code === '22P02' &&
+      (msg.includes('integer') || msg.includes('bigint') || msg.includes('smallint'))
+    ) {
+      await adaptiveMutate('insert', 'waste_log', buildPayload(resolvedNumericItemId), mutateOpts);
+    } else if (
+      pgErr?.code === '22P02' &&
+      msg.includes('uuid') &&
+      resolvedStringItemId !== cloudId
+    ) {
+      await adaptiveMutate('insert', 'waste_log', buildPayload(cloudId), mutateOpts);
+    } else {
+      throw err;
     }
-  );
+  }
 
   return { cloudId, localId };
 }

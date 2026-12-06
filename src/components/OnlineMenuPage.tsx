@@ -14,6 +14,7 @@ import {
 import {
   deleteRecord,
   getErrorMessage,
+  isMenuAvailable,
   type AddOn,
   type BahanBaku,
   type HoldOrder,
@@ -139,7 +140,7 @@ export function OnlineMenuPage({
   }, [onlineMenuUrl]);
 
   const catalogStats = useMemo(() => {
-    const activeMenus = menus.filter((m) => m.aktif !== false);
+    const activeMenus = menus.filter((m) => isMenuAvailable(m));
     let availableCount = 0;
     let outOfStockCount = 0;
     for (const m of activeMenus) {

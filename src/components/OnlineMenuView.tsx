@@ -22,6 +22,7 @@ import {
   generateLocalId,
   generateQueueCode,
   getErrorMessage,
+  isMenuAvailable,
   supabase,
   type AddOn,
   type BahanBaku,
@@ -97,6 +98,7 @@ function normalizePublicMenu(m: MenuItem, cats: Kategori[]): MenuItem {
       ? cats.find((k) => k.local_id === m.kategori_local_id)?.nama
       : undefined) ||
     'Umum';
+  const resolvedAvailable = isMenuAvailable(m);
   return {
     ...m,
     kategori: catName,
@@ -105,6 +107,8 @@ function normalizePublicMenu(m: MenuItem, cats: Kategori[]): MenuItem {
       typeof m.is_produk_jadi === 'boolean'
         ? m.is_produk_jadi
         : m.pakai_resep === false,
+    is_available: resolvedAvailable,
+    aktif: m.aktif ?? resolvedAvailable,
   };
 }
 
@@ -226,7 +230,7 @@ export function OnlineMenuView({
           setKategoriList(cats);
           setMenus(
             (payload.menus ?? [])
-              .filter((m) => m.aktif !== false)
+              .filter((m) => isMenuAvailable(m))
               .map((m) => normalizePublicMenu(m, cats))
           );
           setAddOns((payload.add_ons ?? []).filter((ao) => ao.aktif !== false));
@@ -283,7 +287,7 @@ export function OnlineMenuView({
 
         const loadedCats = ((katRes.data as Kategori[]) ?? []).slice().sort(sortKategori);
         const loadedMenus = ((menuRes.data as MenuItem[]) ?? [])
-          .filter((m) => m.aktif !== false)
+          .filter((m) => isMenuAvailable(m))
           .map((m) => normalizePublicMenu(m, loadedCats));
 
         if (profileRes.data || loadedMenus.length > 0) {
@@ -358,7 +362,7 @@ export function OnlineMenuView({
   }, [initialData, loadStoreMenu]);
 
   const activeMenus = useMemo(
-    () => menus.filter((m) => m.aktif !== false),
+    () => menus.filter((m) => isMenuAvailable(m)),
     [menus]
   );
 
@@ -671,6 +675,7 @@ export function OnlineMenuView({
     let latestMenus = menus;
     let latestResep = resepMenu;
     let latestBahan = bahanBaku;
+    let rpcFetchedMenus = false;
 
     if (!usingSnapshotFallback && storeId) {
       try {
@@ -686,10 +691,9 @@ export function OnlineMenuView({
           };
           const freshCats = (payload.kategori ?? kategoriList).slice().sort(sortKategori);
           if (Array.isArray(payload.menus)) {
-            latestMenus = payload.menus
-              .filter((m) => m.aktif !== false)
-              .map((m) => normalizePublicMenu(m, freshCats));
-            setMenus(latestMenus);
+            rpcFetchedMenus = true;
+            latestMenus = payload.menus.map((m) => normalizePublicMenu(m, freshCats));
+            setMenus(latestMenus.filter((m) => isMenuAvailable(m)));
           }
           if (Array.isArray(payload.resep_menu)) {
             latestResep = payload.resep_menu.map((r) => ({
@@ -710,7 +714,10 @@ export function OnlineMenuView({
 
     const cartWithLatestMenu = cart.map((item) => {
       const freshMenu = latestMenus.find((m) => m.id === item.menu.id);
-      return freshMenu ? { ...item, menu: freshMenu } : item;
+      if (freshMenu) return { ...item, menu: freshMenu };
+      return rpcFetchedMenus
+        ? { ...item, menu: { ...item.menu, is_available: false, aktif: false } }
+        : item;
     });
 
     const validation = validateCartAgainstBufferStock(
@@ -1112,8 +1119,10 @@ export function OnlineMenuView({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
               {filteredMenus.map(({ menu, availability, linkedAddOns }) => {
                 const isJustAdded = justAddedId === menu.id;
-                const isAvailableOnline = availability.isAvailableOnline;
-                const isCashierOnly = !isAvailableOnline && availability.stokAktual > 0;
+                const isMenuActive = isMenuAvailable(menu);
+                const isAvailableOnline = isMenuActive && availability.isAvailableOnline;
+                const isCashierOnly =
+                  isMenuActive && !isAvailableOnline && availability.stokAktual > 0;
                 const remainingAddable = isAvailableOnline
                   ? getRemainingOnlineQuotaForMenu(menu, cart, resepMenu, bahanBaku)
                   : 0;
@@ -1138,7 +1147,9 @@ export function OnlineMenuView({
                             {menu.kategori || 'Menu'}
                           </span>
                           <span aria-hidden="true">·</span>
-                          {isAvailableOnline || isCashierOnly ? (
+                          {!isMenuActive ? (
+                            <span className="text-red-600 font-medium">Tidak Tersedia</span>
+                          ) : isAvailableOnline || isCashierOnly ? (
                             <span className="text-emerald-700 font-medium">
                               Tersedia
                             </span>
@@ -1237,7 +1248,11 @@ export function OnlineMenuView({
                                 : 'text-[#64748B] bg-[#F4F8FB] border border-[#DCE7F0]'
                             }`}
                           >
-                            {isCashierOnly ? 'Pesan di Kasir' : 'Habis'}
+                            {!isMenuActive
+                              ? 'Tidak Tersedia'
+                              : isCashierOnly
+                                ? 'Pesan di Kasir'
+                                : 'Habis'}
                           </button>
                         )}
                       </div>
