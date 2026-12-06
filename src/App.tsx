@@ -118,15 +118,24 @@ const normalizeMenuItem = (m: MenuItem, cats: Kategori[]): MenuItem => {
   };
 };
 
-const normalizeTransaksi = (t: Transaksi): Transaksi => ({
-  ...t,
-  nomor_struk: t.nomor_struk ?? '',
-  tanggal: Number(t.tanggal ?? t.waktu ?? 0),
-  service: Number(t.service ?? t.service_charge ?? 0),
-  total_hpp: Number(t.total_hpp ?? t.total_modal ?? 0),
-  metode_bayar: t.metode_bayar ?? t.metode_pembayaran ?? 'TUNAI',
-  nama_kasir: t.nama_kasir ?? '',
-});
+const normalizeTransaksi = (t: Transaksi): Transaksi => {
+  const resolvedTotal = Number(t.total_bayar ?? t.total ?? 0);
+  const rawSubtotal = Number(t.subtotal ?? 0);
+  const fallbackTotal = Number(t.total ?? t.total_bayar ?? 0);
+  return {
+    ...t,
+    nomor_struk: t.nomor_struk ?? '',
+    tanggal: Number(t.tanggal ?? t.waktu ?? 0),
+    subtotal: rawSubtotal > 0 ? rawSubtotal : fallbackTotal,
+    diskon: Math.max(0, Number(t.diskon ?? 0)),
+    keterangan_diskon: t.keterangan_diskon?.trim() || null,
+    service: Number(t.service ?? t.service_charge ?? 0),
+    total_bayar: resolvedTotal,
+    total_hpp: Number(t.total_hpp ?? t.total_modal ?? 0),
+    metode_bayar: t.metode_bayar ?? t.metode_pembayaran ?? 'TUNAI',
+    nama_kasir: t.nama_kasir ?? '',
+  };
+};
 
 const normalizeResepMenu = (r: ResepMenu): ResepMenu => ({
   ...r,

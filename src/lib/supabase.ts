@@ -285,9 +285,11 @@ export interface Transaksi {
   waktu?: number | null;
   subtotal?: number | null;
   diskon?: number | null;
+  keterangan_diskon?: string | null;
   pajak?: number | null;
   service?: number | null;
   service_charge?: number | null;
+  total?: number | null;
   total_bayar: number;
   total_hpp: number;
   total_modal?: number | null;

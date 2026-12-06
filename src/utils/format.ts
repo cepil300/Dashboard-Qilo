@@ -159,26 +159,27 @@ export function normalizePaymentMethodCategory(rawMethod: string | null | undefi
 export function computeTransaksiFinancials(t: Transaksi): {
   subtotal: number;
   diskon: number;
+  keteranganDiskon: string;
   pajak: number;
   service: number;
   totalBayar: number;
   totalHpp: number;
   labaKotor: number;
 } {
-  const totalBayar = Number(t.total_bayar ?? 0);
+  const totalBayar = Number(t.total_bayar ?? t.total ?? 0);
   const totalHpp = Number(t.total_hpp ?? t.total_modal ?? 0);
-  const diskon = Number(t.diskon ?? 0);
+  const diskon = Math.max(0, Number(t.diskon ?? 0));
+  const keteranganDiskon = (t.keterangan_diskon ?? '').trim();
   const pajak = Number(t.pajak ?? 0);
   const service = Number(t.service ?? t.service_charge ?? 0);
-  const rawSubtotal = t.subtotal;
-  const subtotal =
-    rawSubtotal !== undefined && rawSubtotal !== null
-      ? Number(rawSubtotal)
-      : Math.max(0, totalBayar + diskon - pajak - service);
+  const rawSubtotal = Number(t.subtotal ?? 0);
+  const fallbackTotal = Number(t.total ?? t.total_bayar ?? 0);
+  const subtotal = rawSubtotal > 0 ? rawSubtotal : fallbackTotal;
   const labaKotor = t.is_void ? 0 : totalBayar - totalHpp;
   return {
     subtotal,
     diskon,
+    keteranganDiskon,
     pajak,
     service,
     totalBayar,

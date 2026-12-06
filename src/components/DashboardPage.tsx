@@ -593,6 +593,7 @@ export function DashboardPage({
   const metrics = useMemo(() => {
     let subtotal = 0;
     let diskon = 0;
+    let discountedCount = 0;
     let pajak = 0;
     let service = 0;
     let omzet = 0;
@@ -609,6 +610,7 @@ export function DashboardPage({
       activeCount += 1;
       subtotal += fin.subtotal;
       diskon += fin.diskon;
+      if (fin.diskon > 0) discountedCount += 1;
       pajak += fin.pajak;
       service += fin.service;
       omzet += fin.totalBayar;
@@ -624,6 +626,7 @@ export function DashboardPage({
     return {
       subtotal,
       diskon,
+      discountedCount,
       pajak,
       service,
       omzet,
@@ -649,7 +652,7 @@ export function DashboardPage({
     for (const t of filteredTransaksi) {
       if (t.is_void) continue;
       const cat = normalizePaymentMethodCategory(t.metode_bayar);
-      const bayar = Number(t.total_bayar ?? 0);
+      const bayar = computeTransaksiFinancials(t).totalBayar;
       totalOmzet += bayar;
       const entry = map.get(cat) ?? { count: 0, total: 0 };
       entry.count += 1;
@@ -1026,7 +1029,7 @@ export function DashboardPage({
 
       const existing = map.get(lowered) ?? { nama: cashier, count: 0, omzet: 0, lastAt: 0 };
       existing.count += 1;
-      existing.omzet += Number(t.total_bayar ?? 0);
+      existing.omzet += Number(t.total_bayar ?? t.total ?? 0);
       if (txMs > existing.lastAt) existing.lastAt = txMs;
       map.set(lowered, existing);
     }
@@ -1111,6 +1114,7 @@ export function DashboardPage({
       'Metode Bayar',
       'Subtotal',
       'Diskon',
+      'Keterangan Diskon',
       'Pajak',
       'Service',
       'Total Bayar',
@@ -1134,6 +1138,7 @@ export function DashboardPage({
         t.metode_bayar || '-',
         fin.subtotal,
         fin.diskon,
+        fin.keteranganDiskon || '-',
         fin.pajak,
         fin.service,
         fin.totalBayar,
@@ -1918,7 +1923,9 @@ export function DashboardPage({
             </p>
           )}
           <p className="mt-1.5 text-xs text-[#64748B]">
-            {metrics.diskon > 0 ? `Diskon ${formatRupiah(metrics.diskon)}` : 'Transaksi selesai'}
+            {metrics.diskon > 0
+              ? `Total Diskon Diberikan ${formatRupiah(metrics.diskon)} (${metrics.discountedCount} trx)`
+              : 'Transaksi selesai'}
             {metrics.pajak + metrics.service > 0
               ? ` · Pajak & Service ${formatRupiah(metrics.pajak + metrics.service)}`
               : ''}
@@ -2514,7 +2521,10 @@ export function DashboardPage({
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-[#475569]">
-                    <span>Total Diskon</span>
+                    <span>
+                      Total Diskon Diberikan
+                      {metrics.discountedCount > 0 ? ` (${metrics.discountedCount} trx)` : ''}
+                    </span>
                     <span className="font-mono tabular-nums text-red-600">
                       -{formatRupiah(metrics.diskon)}
                     </span>
@@ -3415,7 +3425,15 @@ export function DashboardPage({
                               trx.is_void ? 'line-through text-[#94A3B8]' : 'text-[#0F172A]'
                             }`}
                           >
-                            {formatRupiah(fin.totalBayar)}
+                            <span className="block">{formatRupiah(fin.totalBayar)}</span>
+                            {fin.diskon > 0 && !trx.is_void && (
+                              <span
+                                title={fin.keteranganDiskon || undefined}
+                                className="block text-[11px] font-medium text-red-600 mt-0.5"
+                              >
+                                Diskon -{formatRupiah(fin.diskon)}
+                              </span>
+                            )}
                           </td>
                           <td
                             className={`py-3 px-4 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
@@ -3966,9 +3984,16 @@ export function DashboardPage({
                   </span>
                 </div>
                 {activeReceiptFin.diskon > 0 && (
-                  <div className="flex items-center justify-between text-red-600">
-                    <span>Diskon</span>
-                    <span className="font-mono tabular-nums">
+                  <div className="flex items-center justify-between gap-3 text-red-600">
+                    <span className="min-w-0">
+                      Diskon
+                      {activeReceiptFin.keteranganDiskon ? (
+                        <span className="ml-1.5 text-xs text-red-500 font-normal">
+                          ({activeReceiptFin.keteranganDiskon})
+                        </span>
+                      ) : null}
+                    </span>
+                    <span className="font-mono tabular-nums shrink-0">
                       -{formatRupiah(activeReceiptFin.diskon)}
                     </span>
                   </div>
