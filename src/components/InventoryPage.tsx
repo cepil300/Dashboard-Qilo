@@ -37,6 +37,7 @@ import {
   type BahanBaku,
   type LogStok,
   type MenuItem,
+  type WasteLog,
 } from '../lib/supabase';
 import {
   downloadCsv,
@@ -54,6 +55,7 @@ interface InventoryPageProps {
   bahanBaku: BahanBaku[];
   menus?: MenuItem[];
   logStok?: LogStok[];
+  wasteLog?: WasteLog[];
   loading: boolean;
   syncing?: boolean;
   onRefresh: () => Promise<void>;
@@ -64,7 +66,7 @@ interface InventoryPageProps {
 type InventorySubTab = 'bahan' | 'opname_massal' | 'mutasi' | 'produk_jadi';
 type StockFilterMode = 'all' | 'critical' | 'low' | 'empty';
 type BulkOpnameFilter = 'all' | 'filled' | 'diff' | 'critical';
-type LogActivityCategory = 'ALL' | 'MASUK' | 'KELUAR' | 'OPNAME' | 'KOREKSI';
+type LogActivityCategory = 'ALL' | 'MASUK' | 'KELUAR' | 'OPNAME' | 'KOREKSI' | 'WASTE';
 
 const UNIT_SUGGESTIONS = ['gram', 'ml', 'kg', 'liter', 'pcs', 'pack', 'botol', 'kaleng'];
 const PACKAGING_SUGGESTIONS = ['Botol', 'Pack', 'Dus', 'Karton', 'Kaleng', 'Box', 'Pouch'];
@@ -254,6 +256,26 @@ function getLogTime(log: LogStok): number {
   return getSortableTimeMs(log.waktu ?? log.tanggal ?? log.created_at ?? log.updated_at);
 }
 
+function getWasteQty(w: WasteLog): number {
+  return Number(w.jumlah ?? w.qty ?? 0);
+}
+
+function getWasteLoss(w: WasteLog): number {
+  return Number(w.total_kerugian ?? w.nilai_kerugian ?? w.estimasi_kerugian ?? 0);
+}
+
+function getWasteNote(w: WasteLog): string {
+  return (w.keterangan ?? w.alasan ?? w.catatan ?? '-').trim() || '-';
+}
+
+function getWasteActor(w: WasteLog): string {
+  return (w.oleh ?? (w as WasteLog & { nama_kasir?: string | null }).nama_kasir ?? 'Kasir').trim();
+}
+
+function getWasteTime(w: WasteLog): number {
+  return getSortableTimeMs(w.waktu ?? w.tanggal ?? w.created_at ?? w.updated_at);
+}
+
 function findBahanForLog(log: LogStok, list: BahanBaku[]): BahanBaku | undefined {
   const logBahanId = log.bahan_id ?? log.bahan_baku_id ?? null;
   const logLocalId = log.bahan_local_id ?? log.bahan_baku_local_id ?? null;
@@ -299,6 +321,7 @@ export function InventoryPage({
   bahanBaku,
   menus = [],
   logStok = [],
+  wasteLog = [],
   loading,
   syncing = false,
   onRefresh,
@@ -309,8 +332,9 @@ export function InventoryPage({
   const [searchQuery, setSearchQuery] = useState('');
   const [stockFilter, setStockFilter] = useState<StockFilterMode>('all');
 
-  // Direct log_stok state for Mutasi tab (synced with Supabase & parent prop)
+  // Direct log_stok & waste_log state for Mutasi tab (synced with Supabase & parent props)
   const [remoteLogs, setRemoteLogs] = useState<LogStok[] | null>(null);
+  const [remoteWasteLogs, setRemoteWasteLogs] = useState<WasteLog[] | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [logSearchQuery, setLogSearchQuery] = useState('');
   const [logActivityFilter, setLogActivityFilter] = useState<LogActivityCategory>('ALL');
@@ -384,26 +408,55 @@ export function InventoryPage({
   const [wasteKeterangan, setWasteKeterangan] = useState('');
   const [wasteDeductStock, setWasteDeductStock] = useState(true);
   const [savingWaste, setSavingWaste] = useState(false);
+  const [deleteWasteTarget, setDeleteWasteTarget] = useState<WasteLog | null>(null);
+  const [deletingWaste, setDeletingWaste] = useState(false);
 
   const fetchFreshLogStok = useCallback(async () => {
     if (!userId) return;
     setLoadingLogs(true);
     try {
-      const allRows: LogStok[] = [];
-      const pageSize = 1000;
-      for (let page = 0; page < 5; page += 1) {
-        const from = page * pageSize;
-        const to = from + pageSize - 1;
-        const { data, error } = await supabase
-          .from('log_stok')
-          .select('*')
-          .eq('user_id', userId)
-          .range(from, to);
-        if (error) throw error;
-        const batch = (data as LogStok[]) ?? [];
-        allRows.push(...batch);
-        if (batch.length < pageSize) break;
-      }
+      const fetchAllRemoteLogs = async (): Promise<LogStok[]> => {
+        const allRows: LogStok[] = [];
+        const pageSize = 1000;
+        for (let page = 0; page < 5; page += 1) {
+          const from = page * pageSize;
+          const to = from + pageSize - 1;
+          const { data, error } = await supabase
+            .from('log_stok')
+            .select('*')
+            .eq('user_id', userId)
+            .range(from, to);
+          if (error) throw error;
+          const batch = (data as LogStok[]) ?? [];
+          allRows.push(...batch);
+          if (batch.length < pageSize) break;
+        }
+        return allRows;
+      };
+
+      const fetchAllRemoteWaste = async (): Promise<WasteLog[]> => {
+        const allRows: WasteLog[] = [];
+        const pageSize = 1000;
+        for (let page = 0; page < 5; page += 1) {
+          const from = page * pageSize;
+          const to = from + pageSize - 1;
+          const { data, error } = await supabase
+            .from('waste_log')
+            .select('*')
+            .eq('user_id', userId)
+            .range(from, to);
+          if (error) throw error;
+          const batch = (data as WasteLog[]) ?? [];
+          allRows.push(...batch);
+          if (batch.length < pageSize) break;
+        }
+        return allRows;
+      };
+
+      const [allRows, allWasteRows] = await Promise.all([
+        fetchAllRemoteLogs(),
+        fetchAllRemoteWaste(),
+      ]);
 
       const normalized = allRows
         .map((l) => ({
@@ -418,7 +471,17 @@ export function InventoryPage({
         }))
         .sort((a, b) => getLogTime(b) - getLogTime(a));
 
+      const normalizedWaste = allWasteRows
+        .map((w) => ({
+          ...w,
+          bahan_local_id: w.bahan_local_id ?? w.bahan_baku_local_id ?? null,
+          total_kerugian: w.total_kerugian ?? w.nilai_kerugian ?? w.estimasi_kerugian ?? 0,
+          keterangan: w.keterangan ?? w.alasan ?? w.catatan ?? null,
+        }))
+        .sort((a, b) => getWasteTime(b) - getWasteTime(a));
+
       setRemoteLogs(normalized);
+      setRemoteWasteLogs(normalizedWaste);
     } catch (err: unknown) {
       onNotify('error', getErrorMessage(err, 'Gagal memuat riwayat mutasi stok dari server.'));
     } finally {
@@ -432,10 +495,14 @@ export function InventoryPage({
     }
   }, [activeSubTab, fetchFreshLogStok]);
 
-  // Keep remoteLogs aligned when parent logStok updates after mutations
+  // Keep remoteLogs & remoteWasteLogs aligned when parent props update after mutations
   useEffect(() => {
     setRemoteLogs(null);
   }, [logStok]);
+
+  useEffect(() => {
+    setRemoteWasteLogs(null);
+  }, [wasteLog]);
 
   const effectiveLogs = useMemo(() => {
     const source = remoteLogs ?? logStok;
@@ -445,6 +512,15 @@ export function InventoryPage({
       return normalizeTimestamp(b.updated_at) - normalizeTimestamp(a.updated_at);
     });
   }, [remoteLogs, logStok]);
+
+  const effectiveWasteLogs = useMemo(() => {
+    const source = remoteWasteLogs ?? wasteLog;
+    return [...source].sort((a, b) => {
+      const diff = getWasteTime(b) - getWasteTime(a);
+      if (diff !== 0) return diff;
+      return normalizeTimestamp(b.updated_at) - normalizeTimestamp(a.updated_at);
+    });
+  }, [remoteWasteLogs, wasteLog]);
 
   const produkJadiMenus = useMemo(
     () => menus.filter((m) => m.is_produk_jadi || m.pakai_resep === false),
@@ -539,13 +615,42 @@ export function InventoryPage({
   }, [effectiveLogs, logSearchQuery, logActivityFilter, bahanBaku]);
 
   const logCounts = useMemo(() => {
-    const counts = { ALL: effectiveLogs.length, MASUK: 0, KELUAR: 0, OPNAME: 0, KOREKSI: 0 };
+    const counts = {
+      ALL: effectiveLogs.length,
+      MASUK: 0,
+      KELUAR: 0,
+      OPNAME: 0,
+      KOREKSI: 0,
+      WASTE: effectiveWasteLogs.length,
+    };
     for (const log of effectiveLogs) {
       const { category } = classifyLogActivity(log);
       counts[category] += 1;
     }
     return counts;
-  }, [effectiveLogs]);
+  }, [effectiveLogs, effectiveWasteLogs.length]);
+
+  const filteredWasteLogs = useMemo(() => {
+    const q = logSearchQuery.trim().toLowerCase();
+    if (!q) return effectiveWasteLogs;
+    return effectiveWasteLogs.filter((w) => {
+      const nama = (w.nama_item || '').toLowerCase();
+      const satuan = (w.satuan || '').toLowerCase();
+      const note = getWasteNote(w).toLowerCase();
+      const actor = getWasteActor(w).toLowerCase();
+      return (
+        nama.includes(q) ||
+        satuan.includes(q) ||
+        note.includes(q) ||
+        actor.includes(q)
+      );
+    });
+  }, [effectiveWasteLogs, logSearchQuery]);
+
+  const filteredWasteTotalLoss = useMemo(
+    () => filteredWasteLogs.reduce((acc, w) => acc + getWasteLoss(w), 0),
+    [filteredWasteLogs]
+  );
 
   const negativeStockItems = useMemo(() => {
     const bahanNeg = bahanBaku
@@ -1020,6 +1125,37 @@ export function InventoryPage({
     const stamp = new Date().toISOString().slice(0, 10);
     downloadCsv(`riwayat-mutasi-stok-qilo-${stamp}.csv`, headers, rows);
     onNotify('success', `Berhasil mengekspor ${filteredLogs.length} baris mutasi stok ke CSV.`);
+  };
+
+  const handleExportWasteLogCsv = () => {
+    if (filteredWasteLogs.length === 0) {
+      onNotify('info', 'Belum ada histori waste untuk diekspor.');
+      return;
+    }
+
+    const headers = [
+      'Waktu',
+      'Nama Item',
+      'Jumlah',
+      'Satuan',
+      'Estimasi Kerugian (Rp)',
+      'Oleh',
+      'Keterangan',
+    ];
+
+    const rows = filteredWasteLogs.map((w) => [
+      formatDateTime(getWasteTime(w)),
+      w.nama_item || '-',
+      getWasteQty(w),
+      w.satuan || '-',
+      getWasteLoss(w),
+      getWasteActor(w),
+      getWasteNote(w),
+    ]);
+
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadCsv(`histori-waste-qilo-${stamp}.csv`, headers, rows);
+    onNotify('success', `Berhasil mengekspor ${filteredWasteLogs.length} catatan waste ke CSV.`);
   };
 
   const openAddModal = () => {
@@ -1759,6 +1895,24 @@ export function InventoryPage({
     }
   };
 
+  const handleConfirmDeleteWaste = async () => {
+    if (!deleteWasteTarget || !userId) return;
+    setDeletingWaste(true);
+    try {
+      await deleteRecord('waste_log', deleteWasteTarget, userId);
+      await onRefresh();
+      onNotify(
+        'success',
+        `Catatan waste "${deleteWasteTarget.nama_item || 'Waste'}" berhasil dihapus.`
+      );
+      setDeleteWasteTarget(null);
+    } catch (err: unknown) {
+      onNotify('error', getErrorMessage(err, 'Gagal menghapus catatan waste.'));
+    } finally {
+      setDeletingWaste(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -1796,11 +1950,21 @@ export function InventoryPage({
 
           <button
             type="button"
-            onClick={activeSubTab === 'mutasi' ? handleExportLogStokCsv : handleExportStockCsv}
+            onClick={
+              activeSubTab === 'mutasi'
+                ? logActivityFilter === 'WASTE'
+                  ? handleExportWasteLogCsv
+                  : handleExportLogStokCsv
+                : handleExportStockCsv
+            }
             className="inline-flex items-center gap-2 px-3 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
           >
             <Download className="w-4 h-4 text-[#00A2E8]" />
-            {activeSubTab === 'mutasi' ? 'Ekspor Log CSV' : 'Ekspor Stok CSV'}
+            {activeSubTab === 'mutasi'
+              ? logActivityFilter === 'WASTE'
+                ? 'Ekspor Waste CSV'
+                : 'Ekspor Log CSV'
+              : 'Ekspor Stok CSV'}
           </button>
 
           <button
@@ -2785,6 +2949,7 @@ export function InventoryPage({
                   { id: 'KELUAR', label: `Terjual / Keluar (${logCounts.KELUAR})` },
                   { id: 'OPNAME', label: `Stock Opname (${logCounts.OPNAME})` },
                   { id: 'KOREKSI', label: `Koreksi (${logCounts.KOREKSI})` },
+                  { id: 'WASTE', label: `Waste (${logCounts.WASTE})` },
                 ] as const
               ).map((opt) => (
                 <button
@@ -2793,7 +2958,9 @@ export function InventoryPage({
                   onClick={() => setLogActivityFilter(opt.id)}
                   className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
                     logActivityFilter === opt.id
-                      ? 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
+                      ? opt.id === 'WASTE'
+                        ? 'bg-amber-50 text-amber-800 shadow-xs border border-amber-200'
+                        : 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
                       : 'text-[#475569] hover:text-[#0F172A]'
                   }`}
                 >
@@ -2803,6 +2970,168 @@ export function InventoryPage({
             </div>
           </div>
 
+          {logActivityFilter === 'WASTE' ? (
+            <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-[#E6EEF5] flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600" />
+                  <div>
+                    <h2 className="text-sm font-semibold text-[#0F172A]">
+                      Histori Waste / Barang Rusak (<code className="font-mono text-xs">waste_log</code>)
+                    </h2>
+                    <p className="text-xs text-[#64748B]">
+                      Menampilkan {filteredWasteLogs.length} dari {effectiveWasteLogs.length} catatan waste · Total estimasi kerugian:{' '}
+                      <span className="font-mono font-bold text-amber-700">
+                        {formatRupiah(filteredWasteTotalLoss)}
+                      </span>
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openWasteModal()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Catat Waste
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void fetchFreshLogStok()}
+                    disabled={loadingLogs}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-lg transition-colors disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingLogs ? 'animate-spin' : ''}`} />
+                    Muat Ulang Log
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportWasteLogCsv}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-lg transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Ekspor Waste CSV
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
+                      <th className="py-3.5 px-5 whitespace-nowrap">Waktu</th>
+                      <th className="py-3.5 px-4 whitespace-nowrap">Nama Item</th>
+                      <th className="py-3.5 px-4 text-right whitespace-nowrap">Jumlah</th>
+                      <th className="py-3.5 px-4 text-right whitespace-nowrap">Estimasi Kerugian</th>
+                      <th className="py-3.5 px-4 whitespace-nowrap">Keterangan &amp; Petugas</th>
+                      <th className="py-3.5 px-5 text-right whitespace-nowrap">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                    {loadingLogs && effectiveWasteLogs.length === 0 ? (
+                      Array.from({ length: 4 }).map((_, i) => (
+                        <tr key={i} className="animate-pulse">
+                          <td className="py-3.5 px-5"><div className="h-4 w-28 bg-[#E4EDF5] rounded" /></td>
+                          <td className="py-3.5 px-4"><div className="h-4 w-32 bg-[#E4EDF5] rounded" /></td>
+                          <td className="py-3.5 px-4"><div className="h-4 w-20 bg-[#E4EDF5] rounded ml-auto" /></td>
+                          <td className="py-3.5 px-4"><div className="h-4 w-24 bg-[#E4EDF5] rounded ml-auto" /></td>
+                          <td className="py-3.5 px-4"><div className="h-4 w-48 bg-[#E4EDF5] rounded" /></td>
+                          <td className="py-3.5 px-5"><div className="h-6 w-8 bg-[#E4EDF5] rounded ml-auto" /></td>
+                        </tr>
+                      ))
+                    ) : filteredWasteLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-14 px-6 text-center">
+                          <AlertTriangle className="w-9 h-9 text-amber-500/70 mx-auto mb-2.5" />
+                          <p className="text-sm font-semibold text-[#0F172A]">
+                            {effectiveWasteLogs.length === 0
+                              ? 'Belum ada histori waste / barang rusak'
+                              : 'Tidak ada histori waste yang cocok'}
+                          </p>
+                          <p className="text-xs text-[#64748B] mt-1">
+                            {effectiveWasteLogs.length === 0
+                              ? 'Catat bahan basi, tumpah, atau produk rusak melalui tombol Waste agar kerugian dan pengurangan stok terekam rapi.'
+                              : 'Coba ubah kata kunci pencarian untuk melihat catatan waste lainnya.'}
+                          </p>
+                          {effectiveWasteLogs.length === 0 && (
+                            <button
+                              type="button"
+                              onClick={() => openWasteModal()}
+                              className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-xl transition-colors"
+                            >
+                              <Plus className="w-4 h-4" />
+                              Catat Waste Baru
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredWasteLogs.map((w) => {
+                        const ts = getWasteTime(w);
+                        const qty = getWasteQty(w);
+                        const loss = getWasteLoss(w);
+                        const sourceBadge = w.bahan_id || w.bahan_local_id
+                          ? 'Bahan Baku'
+                          : w.menu_id || w.menu_local_id
+                            ? 'Produk Jadi'
+                            : 'Manual';
+
+                        return (
+                          <tr key={w.id} className="hover:bg-[#F4F8FB] transition-colors">
+                            <td className="py-3.5 px-5 text-xs font-mono text-[#475569] whitespace-nowrap">
+                              {ts > 0 ? formatDateTime(ts) : '-'}
+                            </td>
+                            <td className="py-3.5 px-4 font-semibold text-[#0F172A] whitespace-nowrap">
+                              <div>{w.nama_item || '-'}</div>
+                              <span className="inline-block mt-0.5 px-1.5 py-0.5 text-[10px] font-medium bg-[#F4F8FB] border border-[#DCE7F0] text-[#475569] rounded">
+                                {sourceBadge}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold text-red-600 whitespace-nowrap">
+                              -{formatNumber(qty)} {w.satuan || ''}
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-amber-700 whitespace-nowrap">
+                              {formatRupiah(loss)}
+                            </td>
+                            <td className="py-3.5 px-4 text-xs text-[#475569] max-w-md">
+                              <p className="text-[#0F172A] leading-relaxed">{getWasteNote(w)}</p>
+                              <span className="block mt-0.5 text-[11px] text-[#64748B]">
+                                Oleh: {getWasteActor(w)}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => setDeleteWasteTarget(w)}
+                                aria-label={`Hapus catatan waste ${w.nama_item || w.id}`}
+                                className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                  {filteredWasteLogs.length > 0 && (
+                    <tfoot>
+                      <tr className="border-t border-[#DCE7F0] bg-[#F4F8FB] text-xs font-semibold text-[#0F172A]">
+                        <td colSpan={3} className="py-3 px-5">
+                          Total ({formatNumber(filteredWasteLogs.length)} catatan waste)
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-sm font-bold text-amber-700 whitespace-nowrap">
+                          {formatRupiah(filteredWasteTotalLoss)}
+                        </td>
+                        <td colSpan={2} className="py-3 px-4" />
+                      </tr>
+                    </tfoot>
+                  )}
+                </table>
+              </div>
+            </section>
+          ) : (
           <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
             <div className="px-5 py-4 border-b border-[#E6EEF5] flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
@@ -2978,6 +3307,7 @@ export function InventoryPage({
               </table>
             </div>
           </section>
+          )}
         </div>
       )}
 
@@ -4502,6 +4832,19 @@ export function InventoryPage({
         loading={deleting}
         onConfirm={handleConfirmDelete}
         onCancel={() => setDeleteTarget(null)}
+      />
+
+      {/* Delete Waste Confirmation */}
+      <ConfirmModal
+        open={Boolean(deleteWasteTarget)}
+        title="Hapus Catatan Waste?"
+        description={`Catatan waste "${deleteWasteTarget?.nama_item ?? ''}" senilai ${formatRupiah(
+          deleteWasteTarget ? getWasteLoss(deleteWasteTarget) : 0
+        )} akan dihapus dari laporan.`}
+        confirmLabel="Ya, Hapus"
+        loading={deletingWaste}
+        onConfirm={handleConfirmDeleteWaste}
+        onCancel={() => setDeleteWasteTarget(null)}
       />
     </div>
   );

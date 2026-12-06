@@ -156,6 +156,20 @@ const normalizeWasteLog = (w: WasteLog): WasteLog => ({
   keterangan: w.keterangan ?? w.alasan ?? w.catatan ?? null,
 });
 
+const normalizePengeluaranKas = (p: PengeluaranKas): PengeluaranKas => ({
+  ...p,
+  kategori_pengeluaran: (
+    p.kategori_pengeluaran ??
+    p.kategori_kas ??
+    p.kategori ??
+    'OPERASIONAL'
+  ).trim(),
+  jumlah: Number(p.jumlah ?? p.nominal ?? 0),
+  oleh: (p.oleh ?? p.nama_kasir ?? 'Kasir').trim(),
+  waktu: p.waktu ?? p.tanggal ?? p.created_at ?? null,
+  keterangan: (p.keterangan ?? '-').trim() || '-',
+});
+
 const normalizeShiftKasir = (s: ShiftKasir): ShiftKasir => ({
   ...s,
   nama_kasir:
@@ -225,6 +239,48 @@ async function fetchAllLogStok(userId: string): Promise<{ data: LogStok[] | null
       .range(from, to);
     if (error) return { data: null, error };
     const batch = (data as LogStok[]) ?? [];
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  return { data: allRows, error: null };
+}
+
+async function fetchAllPengeluaranKas(
+  userId: string
+): Promise<{ data: PengeluaranKas[] | null; error: unknown }> {
+  const allRows: PengeluaranKas[] = [];
+  const pageSize = 1000;
+  for (let page = 0; page < 5; page += 1) {
+    const from = page * pageSize;
+    const to = from + pageSize - 1;
+    const { data, error } = await supabase
+      .from('pengeluaran_kas')
+      .select('*')
+      .eq('user_id', userId)
+      .range(from, to);
+    if (error) return { data: null, error };
+    const batch = (data as PengeluaranKas[]) ?? [];
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  return { data: allRows, error: null };
+}
+
+async function fetchAllWasteLog(
+  userId: string
+): Promise<{ data: WasteLog[] | null; error: unknown }> {
+  const allRows: WasteLog[] = [];
+  const pageSize = 1000;
+  for (let page = 0; page < 5; page += 1) {
+    const from = page * pageSize;
+    const to = from + pageSize - 1;
+    const { data, error } = await supabase
+      .from('waste_log')
+      .select('*')
+      .eq('user_id', userId)
+      .range(from, to);
+    if (error) return { data: null, error };
+    const batch = (data as WasteLog[]) ?? [];
     allRows.push(...batch);
     if (batch.length < pageSize) break;
   }
@@ -413,8 +469,8 @@ export default function App() {
           supabase.from('hold_orders').select('*').eq('user_id', userId).limit(100),
           supabase.from('karyawan').select('*').eq('user_id', userId),
           supabase.from('kategori').select('*').eq('user_id', userId),
-          supabase.from('pengeluaran_kas').select('*').eq('user_id', userId).limit(300),
-          supabase.from('waste_log').select('*').eq('user_id', userId).limit(300),
+          fetchAllPengeluaranKas(userId),
+          fetchAllWasteLog(userId),
           supabase.from('resep_menu').select('*').eq('user_id', userId),
           supabase.from('add_ons').select('*').eq('user_id', userId),
           supabase.from('resep_add_on').select('*').eq('user_id', userId),
@@ -500,7 +556,11 @@ export default function App() {
           setKaryawan((karyawanRes.data as Karyawan[]).sort(sortByNamaAsc));
         }
         if (!pengeluaranRes.error && pengeluaranRes.data) {
-          setPengeluaranKas((pengeluaranRes.data as PengeluaranKas[]).sort(sortPengeluaranDesc));
+          setPengeluaranKas(
+            (pengeluaranRes.data as PengeluaranKas[])
+              .map(normalizePengeluaranKas)
+              .sort(sortPengeluaranDesc)
+          );
         }
         if (!wasteRes.error && wasteRes.data) {
           setWasteLog((wasteRes.data as WasteLog[]).map(normalizeWasteLog).sort(sortWasteDesc));
@@ -884,6 +944,7 @@ export default function App() {
               bahanBaku={bahanBaku}
               menus={menus}
               logStok={logStok}
+              wasteLog={wasteLog}
               loading={dataLoading}
               syncing={syncing}
               onRefresh={() => fetchAllData(true, false)}
