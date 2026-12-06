@@ -8,6 +8,8 @@ import {
   Clock,
   CreditCard,
   Download,
+  Edit3,
+  FileText,
   Layers,
   Loader2,
   Package,
@@ -34,11 +36,14 @@ import {
   generateCloudId,
   generateLocalId,
   getErrorMessage,
+  getExpensePaymentMethod,
   insertLogStok,
   sesuaikanStokBahan,
   sesuaikanStokMenu,
+  updateRecordExact,
   type AddOn,
   type BahanBaku,
+  type ExpensePaymentMethod,
   type HoldOrder,
   type Karyawan,
   type MenuItem,
@@ -50,6 +55,7 @@ import {
   type WasteLog,
 } from '../lib/supabase';
 import {
+  aggregateProductSales,
   computeTransaksiFinancials,
   downloadCsv,
   formatDateKey,
@@ -69,6 +75,7 @@ import {
   type PaymentCategory,
 } from '../utils/format';
 import { resolveHoldOrderCode, stripOrderCodeFromNote } from '../utils/menuAvailability';
+import { generateFinancialPdfReport } from '../utils/pdfReport';
 import { ConfirmModal } from './ConfirmModal';
 import { SalesChart, type DailySalesPoint } from './SalesChart';
 
@@ -80,6 +87,8 @@ type ProductSortBy = 'qty' | 'omzet';
 interface DashboardPageProps {
   userId?: string;
   storeName?: string;
+  storeAddress?: string;
+  storePhone?: string;
   transaksi: Transaksi[];
   pengeluaranKas?: PengeluaranKas[];
   wasteLog?: WasteLog[];
@@ -144,6 +153,13 @@ function getExpenseCategoryBadgeClass(category: string): string {
   if (upper === 'OPERASIONAL') return 'bg-amber-50 border-amber-200 text-amber-800';
   if (upper === 'GAJI') return 'bg-indigo-50 border-indigo-200 text-indigo-700';
   return 'bg-[#F4F8FB] border-[#DCE7F0] text-[#475569]';
+}
+
+function getExpensePaymentBadgeClass(method: ExpensePaymentMethod): string {
+  if (method === 'QRIS') {
+    return 'bg-sky-50 border-sky-200 text-[#0077AD]';
+  }
+  return 'bg-emerald-50 border-emerald-200 text-emerald-700';
 }
 
 function getWasteLoss(w: WasteLog): number {
@@ -328,6 +344,8 @@ function computeShiftCashSummary(
   penjualanNonTunai: number;
   totalPenjualan: number;
   pengeluaranShift: number;
+  pengeluaranCashShift: number;
+  pengeluaranQrisShift: number;
   kasAkhirSistem: number;
   kasAkhirAktual: number | null;
   selisihKas: number | null;
@@ -341,30 +359,43 @@ function computeShiftCashSummary(
     s.total_penjualan ?? penjualanTunai + penjualanNonTunai
   );
 
-  const explicitExpense = s.total_pengeluaran ?? s.pengeluaran_kas;
-  let pengeluaranShift = Number(explicitExpense ?? 0);
-  if (explicitExpense === undefined || explicitExpense === null) {
-    const openMs = getSortableTimeMs(getShiftOpenTime(s));
-    const closeMs = getSortableTimeMs(getShiftCloseTime(s)) || Date.now();
-    const cashierLower = getShiftCashierName(s, karyawanList).trim().toLowerCase();
-    pengeluaranShift = allExpenses
-      .filter((p) => {
-        if (p.shift_id && (p.shift_id === s.id || p.shift_id === s.cloud_id)) return true;
-        if (!openMs) return false;
-        const pMs = getExpenseTime(p);
-        if (pMs < openMs || pMs > closeMs) return false;
-        const actor = getExpenseActor(p).trim().toLowerCase();
-        return !cashierLower || cashierLower === 'kasir' || actor === cashierLower;
-      })
-      .reduce((acc, p) => acc + getExpenseAmount(p), 0);
+  const openMs = getSortableTimeMs(getShiftOpenTime(s));
+  const closeMs = getSortableTimeMs(getShiftCloseTime(s)) || Date.now();
+  const cashierLower = getShiftCashierName(s, karyawanList).trim().toLowerCase();
+  const matchedExpenses = allExpenses.filter((p) => {
+    if (p.shift_id && (p.shift_id === s.id || p.shift_id === s.cloud_id)) return true;
+    if (!openMs) return false;
+    const pMs = getExpenseTime(p);
+    if (pMs < openMs || pMs > closeMs) return false;
+    const actor = getExpenseActor(p).trim().toLowerCase();
+    return !cashierLower || cashierLower === 'kasir' || actor === cashierLower;
+  });
+
+  let pengeluaranCashShift = 0;
+  let pengeluaranQrisShift = 0;
+  for (const p of matchedExpenses) {
+    const amt = getExpenseAmount(p);
+    if (getExpensePaymentMethod(p) === 'QRIS') {
+      pengeluaranQrisShift += amt;
+    } else {
+      pengeluaranCashShift += amt;
+    }
   }
+
+  const explicitExpense = s.total_pengeluaran ?? s.pengeluaran_kas;
+  const pengeluaranShift =
+    explicitExpense !== undefined && explicitExpense !== null
+      ? Number(explicitExpense)
+      : pengeluaranCashShift + pengeluaranQrisShift;
 
   const explicitSystem =
     s.kas_akhir_sistem ?? s.kas_sistem ?? s.kas_diharapkan ?? s.expected_cash;
   const kasAkhirSistem =
     explicitSystem !== undefined && explicitSystem !== null
       ? Number(explicitSystem)
-      : modalAwal + penjualanTunai - pengeluaranShift;
+      : modalAwal +
+        penjualanTunai -
+        (matchedExpenses.length > 0 ? pengeluaranCashShift : pengeluaranShift);
 
   const explicitActual =
     s.kas_akhir_aktual ?? s.kas_aktual ?? s.actual_cash ?? s.kas_fisik;
@@ -393,6 +424,8 @@ function computeShiftCashSummary(
     penjualanNonTunai,
     totalPenjualan,
     pengeluaranShift,
+    pengeluaranCashShift,
+    pengeluaranQrisShift,
     kasAkhirSistem,
     kasAkhirAktual,
     selisihKas,
@@ -403,6 +436,8 @@ function computeShiftCashSummary(
 export function DashboardPage({
   userId,
   storeName,
+  storeAddress,
+  storePhone,
   transaksi,
   pengeluaranKas = [],
   wasteLog = [],
@@ -433,7 +468,9 @@ export function DashboardPage({
   const [productSearch, setProductSearch] = useState('');
   const [productSortBy, setProductSortBy] = useState<ProductSortBy>('qty');
   const [expenseCategoryFilter, setExpenseCategoryFilter] = useState<string>('ALL');
+  const [expenseMethodFilter, setExpenseMethodFilter] = useState<'ALL' | ExpensePaymentMethod>('ALL');
   const [expenseSearch, setExpenseSearch] = useState('');
+  const [exportingPdf, setExportingPdf] = useState(false);
   const [selectedReceipt, setSelectedReceipt] = useState<Transaksi | null>(null);
 
   // Void Transaction state inside Receipt Modal
@@ -443,7 +480,9 @@ export function DashboardPage({
 
   // Cash Expense Modal & Delete state
   const [expenseOpen, setExpenseOpen] = useState(false);
+  const [editingExpense, setEditingExpense] = useState<PengeluaranKas | null>(null);
   const [expenseKategori, setExpenseKategori] = useState('OPERASIONAL');
+  const [expenseMetodeBayar, setExpenseMetodeBayar] = useState<ExpensePaymentMethod>('Cash');
   const [expenseKeterangan, setExpenseKeterangan] = useState('');
   const [expenseJumlah, setExpenseJumlah] = useState('');
   const [savingExpense, setSavingExpense] = useState(false);
@@ -496,33 +535,56 @@ export function DashboardPage({
     let startMs: number | null = null;
     let endMs: number | null = null;
     let label = 'Semua Waktu';
+    let pdfLabel = 'Semua Waktu';
+    let pdfSlug = 'Semua_Waktu';
 
     if (range === 'today') {
       startMs = startOfToday;
       endMs = endOfToday;
-      label = `Hari Ini (${formatShortDateLabel(toLocalDateInput(now))})`;
+      const dateStr = toLocalDateInput(now);
+      label = `Hari Ini (${formatShortDateLabel(dateStr)})`;
+      pdfLabel = `Hari Ini (${formatShortDateLabel(dateStr)} ${now.getFullYear()})`;
+      pdfSlug = `Hari_Ini_${dateStr}`;
     } else if (range === 'yesterday') {
       startMs = startOfYesterday;
       endMs = endOfYesterday;
-      label = `Kemarin (${formatShortDateLabel(toLocalDateInput(new Date(startOfYesterday)))})`;
+      const yDate = new Date(startOfYesterday);
+      const dateStr = toLocalDateInput(yDate);
+      label = `Kemarin (${formatShortDateLabel(dateStr)})`;
+      pdfLabel = `Kemarin (${formatShortDateLabel(dateStr)} ${yDate.getFullYear()})`;
+      pdfSlug = `Kemarin_${dateStr}`;
     } else if (range === '7d') {
       startMs = startOf7Days;
       endMs = endOfToday;
+      const startStr = toLocalDateInput(new Date(startOf7Days));
+      const endStr = toLocalDateInput(now);
       label = '7 Hari Terakhir';
+      pdfLabel = `${formatShortDateLabel(startStr)} – ${formatShortDateLabel(endStr)} ${now.getFullYear()}`;
+      pdfSlug = `${startStr}_sd_${endStr}`;
     } else if (range === '30d') {
       startMs = startOf30Days;
       endMs = endOfToday;
+      const startStr = toLocalDateInput(new Date(startOf30Days));
+      const endStr = toLocalDateInput(now);
       label = '30 Hari Terakhir';
+      pdfLabel = `${formatShortDateLabel(startStr)} – ${formatShortDateLabel(endStr)} ${now.getFullYear()}`;
+      pdfSlug = `${startStr}_sd_${endStr}`;
     } else if (range === 'month') {
       startMs = startOfMonth;
       endMs = endOfToday;
+      const startStr = toLocalDateInput(new Date(startOfMonth));
+      const endStr = toLocalDateInput(now);
       label = 'Bulan Ini';
+      pdfLabel = `Bulan Ini (${formatShortDateLabel(startStr)} – ${formatShortDateLabel(endStr)} ${now.getFullYear()})`;
+      pdfSlug = `Bulan_Ini_${startStr.slice(0, 7)}`;
     } else if (range === 'custom') {
       startMs = customStartMs;
       endMs = customEndMs;
       const sLabel = customStart ? formatShortDateLabel(customStart) : 'Awal';
       const eLabel = customEnd ? formatShortDateLabel(customEnd) : 'Sekarang';
       label = `${sLabel} – ${eLabel}`;
+      pdfLabel = label;
+      pdfSlug = `${customStart || 'awal'}_sd_${customEnd || 'akhir'}`;
     }
 
     const isSingleDay =
@@ -533,10 +595,23 @@ export function DashboardPage({
         Boolean(customEnd) &&
         customStart === customEnd);
 
+    const monthlyAnchor =
+      range === 'yesterday'
+        ? new Date(startOfYesterday)
+        : range === 'month'
+          ? new Date(startOfMonth)
+          : range === 'custom'
+            ? new Date(customEndMs ?? customStartMs ?? now.getTime())
+            : now;
+
     return {
       startMs,
       endMs,
       label,
+      pdfLabel,
+      pdfSlug,
+      monthlyYear: monthlyAnchor.getFullYear(),
+      monthlyMonth: monthlyAnchor.getMonth(),
       isSingleDay,
       isInRange: (ms: number): boolean => {
         if (range === 'all') return true;
@@ -618,7 +693,18 @@ export function DashboardPage({
     }
 
     const labaKotor = omzet - hpp;
-    const totalPengeluaran = rangePengeluaran.reduce((acc, p) => acc + getExpenseAmount(p), 0);
+    let totalPengeluaran = 0;
+    let totalPengeluaranCash = 0;
+    let totalPengeluaranQris = 0;
+    for (const p of rangePengeluaran) {
+      const amt = getExpenseAmount(p);
+      totalPengeluaran += amt;
+      if (getExpensePaymentMethod(p) === 'QRIS') {
+        totalPengeluaranQris += amt;
+      } else {
+        totalPengeluaranCash += amt;
+      }
+    }
     const totalWaste = rangeWaste.reduce((acc, w) => acc + getWasteLoss(w), 0);
     const labaBersih = labaKotor - totalPengeluaran;
     const aov = activeCount > 0 ? Math.round(omzet / activeCount) : 0;
@@ -633,6 +719,8 @@ export function DashboardPage({
       hpp,
       labaKotor,
       totalPengeluaran,
+      totalPengeluaranCash,
+      totalPengeluaranQris,
       totalWaste,
       labaBersih,
       activeCount,
@@ -759,68 +847,8 @@ export function DashboardPage({
 
   // Tab 2: Product & Category Report
   const { productRows, categoryRows } = useMemo(() => {
-    const prodMap = new Map<
-      string,
-      {
-        key: string;
-        nama: string;
-        kategori: string;
-        qty: number;
-        omzet: number;
-        hpp: number;
-        profit: number;
-      }
-    >();
-
-    for (const trx of filteredTransaksi) {
-      if (trx.is_void) continue;
-      const { items } = parseTransaksiItems(trx.items_json);
-      if (items.length === 0) continue;
-
-      const fin = computeTransaksiFinancials(trx);
-      const rawItemsOmzet = items.reduce((sum, it) => sum + Number(it.subtotal ?? 0), 0);
-
-      for (const item of items) {
-        const matchedMenu = menus.find(
-          (m) =>
-            (item.menu_id && m.id === item.menu_id) ||
-            (item.menu_local_id && m.local_id === item.menu_local_id) ||
-            m.nama.trim().toLowerCase() === item.nama.trim().toLowerCase()
-        );
-        const nama = (matchedMenu?.nama ?? item.nama ?? 'Menu').trim();
-        const kategori = (matchedMenu?.kategori || 'Umum').trim() || 'Umum';
-        const key = `${nama.toLowerCase()}::${kategori.toLowerCase()}`;
-        const qty = Math.max(0, Number(item.qty ?? 0));
-        const itemOmzet = Number(item.subtotal ?? item.harga * qty);
-
-        let itemHpp = 0;
-        if (item.hpp !== undefined && Number.isFinite(item.hpp)) {
-          itemHpp = Math.max(0, Number(item.hpp)) * qty;
-        } else if (matchedMenu && Number(matchedMenu.hpp ?? 0) > 0) {
-          itemHpp = Number(matchedMenu.hpp) * qty;
-        } else if (fin.totalHpp > 0 && rawItemsOmzet > 0) {
-          itemHpp = (fin.totalHpp * itemOmzet) / rawItemsOmzet;
-        }
-
-        const existing = prodMap.get(key) ?? {
-          key,
-          nama,
-          kategori,
-          qty: 0,
-          omzet: 0,
-          hpp: 0,
-          profit: 0,
-        };
-        existing.qty += qty;
-        existing.omzet += itemOmzet;
-        existing.hpp += itemHpp;
-        existing.profit += itemOmzet - itemHpp;
-        prodMap.set(key, existing);
-      }
-    }
-
+    const allProducts = aggregateProductSales(filteredTransaksi, menus);
     const q = (productSearch || globalSearch).trim().toLowerCase();
-    const allProducts = Array.from(prodMap.values());
     const filteredProducts = allProducts
       .filter(
         (p) =>
@@ -899,7 +927,8 @@ export function DashboardPage({
           (p) =>
             (p.keterangan || '').toLowerCase().includes(q) ||
             getExpenseCategory(p).toLowerCase().includes(q) ||
-            getExpenseActor(p).toLowerCase().includes(q)
+            getExpenseActor(p).toLowerCase().includes(q) ||
+            getExpensePaymentMethod(p).toLowerCase().includes(q)
         );
     return [...list].sort((a, b) => getExpenseTime(b) - getExpenseTime(a));
   }, [rangePengeluaran, globalSearch]);
@@ -924,7 +953,7 @@ export function DashboardPage({
       .sort((a, b) => b.total - a.total || b.count - a.count);
   }, [filteredPengeluaran]);
 
-  const displayedPengeluaran = useMemo(() => {
+  const categoryFilteredPengeluaran = useMemo(() => {
     const q = expenseSearch.trim().toLowerCase();
     return filteredPengeluaran.filter((p) => {
       if (expenseCategoryFilter !== 'ALL') {
@@ -935,10 +964,43 @@ export function DashboardPage({
       return (
         (p.keterangan || '').toLowerCase().includes(q) ||
         getExpenseCategory(p).toLowerCase().includes(q) ||
-        getExpenseActor(p).toLowerCase().includes(q)
+        getExpenseActor(p).toLowerCase().includes(q) ||
+        getExpensePaymentMethod(p).toLowerCase().includes(q)
       );
     });
   }, [filteredPengeluaran, expenseCategoryFilter, expenseSearch]);
+
+  const expenseMethodSummary = useMemo(() => {
+    let cashTotal = 0;
+    let cashCount = 0;
+    let qrisTotal = 0;
+    let qrisCount = 0;
+    for (const p of categoryFilteredPengeluaran) {
+      const amt = getExpenseAmount(p);
+      if (getExpensePaymentMethod(p) === 'QRIS') {
+        qrisTotal += amt;
+        qrisCount += 1;
+      } else {
+        cashTotal += amt;
+        cashCount += 1;
+      }
+    }
+    return {
+      totalAll: cashTotal + qrisTotal,
+      countAll: categoryFilteredPengeluaran.length,
+      cashTotal,
+      cashCount,
+      qrisTotal,
+      qrisCount,
+    };
+  }, [categoryFilteredPengeluaran]);
+
+  const displayedPengeluaran = useMemo(() => {
+    if (expenseMethodFilter === 'ALL') return categoryFilteredPengeluaran;
+    return categoryFilteredPengeluaran.filter(
+      (p) => getExpensePaymentMethod(p) === expenseMethodFilter
+    );
+  }, [categoryFilteredPengeluaran, expenseMethodFilter]);
 
   const displayedPengeluaranTotal = useMemo(
     () => displayedPengeluaran.reduce((acc, p) => acc + getExpenseAmount(p), 0),
@@ -1187,10 +1249,18 @@ export function DashboardPage({
       onNotify('info', 'Tidak ada pengeluaran kas untuk diekspor pada filter ini.');
       return;
     }
-    const headers = ['Waktu', 'Kategori', 'Keterangan', 'Jumlah (Rp)', 'Kasir / Oleh'];
+    const headers = [
+      'Waktu',
+      'Kategori',
+      'Metode Pembayaran',
+      'Keterangan',
+      'Jumlah (Rp)',
+      'Kasir / Oleh',
+    ];
     const rows = exportRows.map((p) => [
       formatDateTime(getExpenseTime(p)),
       getExpenseCategory(p),
+      getExpensePaymentMethod(p),
       p.keterangan || '-',
       getExpenseAmount(p),
       getExpenseActor(p),
@@ -1280,6 +1350,32 @@ export function DashboardPage({
       return;
     }
     handleExportTransaksiCsv();
+  };
+
+  const handleExportPdf = () => {
+    setExportingPdf(true);
+    try {
+      const periodProducts = aggregateProductSales(rangeTransaksi, menus);
+      const filename = generateFinancialPdfReport({
+        storeName,
+        storeAddress,
+        storePhone,
+        periodLabel: periodBounds.pdfLabel,
+        periodFileSlug: periodBounds.pdfSlug,
+        monthlyYear: periodBounds.monthlyYear,
+        monthlyMonth: periodBounds.monthlyMonth,
+        transaksi: rangeTransaksi,
+        pengeluaranKas: rangePengeluaran,
+        allTransaksi: transaksi,
+        allPengeluaranKas: pengeluaranKas,
+        productRows: periodProducts,
+      });
+      onNotify('success', `Laporan PDF "${filename}" berhasil dibuat.`);
+    } catch (err: unknown) {
+      onNotify('error', getErrorMessage(err, 'Gagal mengekspor laporan ke PDF.'));
+    } finally {
+      setExportingPdf(false);
+    }
   };
 
   const handlePrintReport = () => {
@@ -1400,6 +1496,24 @@ export function DashboardPage({
     }
   };
 
+  const openAddExpenseModal = () => {
+    setEditingExpense(null);
+    setExpenseKategori('OPERASIONAL');
+    setExpenseMetodeBayar('Cash');
+    setExpenseKeterangan('');
+    setExpenseJumlah('');
+    setExpenseOpen(true);
+  };
+
+  const openEditExpenseModal = (exp: PengeluaranKas) => {
+    setEditingExpense(exp);
+    setExpenseKategori(getExpenseCategory(exp).toUpperCase() || 'OPERASIONAL');
+    setExpenseMetodeBayar(getExpensePaymentMethod(exp));
+    setExpenseKeterangan(exp.keterangan || '');
+    setExpenseJumlah(String(getExpenseAmount(exp)));
+    setExpenseOpen(true);
+  };
+
   const handleSaveExpense = async (e: FormEvent) => {
     e.preventDefault();
     if (!userId) return;
@@ -1418,24 +1532,64 @@ export function DashboardPage({
 
     setSavingExpense(true);
     try {
-      await catatPengeluaranKas({
-        userId,
-        kategori: expenseKategori,
-        keterangan: ket,
-        jumlah,
-        oleh: 'Owner (Backoffice)',
-        waktu: Date.now(),
-        cloudId: generateCloudId(),
-        shiftId: activeShifts[0]?.id ?? null,
-      });
+      if (editingExpense) {
+        await updateRecordExact(
+          'pengeluaran_kas',
+          {
+            id: editingExpense.id,
+            cloud_id: editingExpense.cloud_id ?? null,
+            local_id: editingExpense.local_id ?? null,
+          },
+          userId,
+          {
+            kategori_pengeluaran: expenseKategori.trim() || 'OPERASIONAL',
+            metode_bayar: expenseMetodeBayar,
+            keterangan: ket,
+            jumlah,
+            updated_at: new Date().toISOString(),
+          },
+          {
+            aliasOverrides: {
+              kategori_pengeluaran: 'kategori_kas',
+              metode_bayar: 'metode_pembayaran',
+              metode_pembayaran: 'sumber_dana',
+              sumber_dana: 'metode',
+              jumlah: 'nominal',
+            },
+          }
+        );
 
-      if (onRefresh) await onRefresh();
-      onNotify('success', `Pengeluaran kas "${ket}" (${formatRupiah(jumlah)}) berhasil dicatat.`);
+        if (onRefresh) await onRefresh();
+        onNotify(
+          'success',
+          `Pengeluaran kas "${ket}" (${expenseMetodeBayar} · ${formatRupiah(jumlah)}) berhasil diperbarui.`
+        );
+      } else {
+        await catatPengeluaranKas({
+          userId,
+          kategori: expenseKategori,
+          keterangan: ket,
+          jumlah,
+          metodeBayar: expenseMetodeBayar,
+          oleh: 'Owner (Backoffice)',
+          waktu: Date.now(),
+          cloudId: generateCloudId(),
+          shiftId: activeShifts[0]?.id ?? null,
+        });
+
+        if (onRefresh) await onRefresh();
+        onNotify(
+          'success',
+          `Pengeluaran kas "${ket}" (${expenseMetodeBayar} · ${formatRupiah(jumlah)}) berhasil dicatat.`
+        );
+      }
+      setEditingExpense(null);
       setExpenseKeterangan('');
       setExpenseJumlah('');
+      setExpenseMetodeBayar('Cash');
       setExpenseOpen(false);
     } catch (err: unknown) {
-      onNotify('error', getErrorMessage(err, 'Gagal mencatat pengeluaran kas.'));
+      onNotify('error', getErrorMessage(err, 'Gagal menyimpan pengeluaran kas.'));
     } finally {
       setSavingExpense(false);
     }
@@ -1766,7 +1920,7 @@ export function DashboardPage({
           {userId && (
             <button
               type="button"
-              onClick={() => setExpenseOpen(true)}
+              onClick={openAddExpenseModal}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0"
             >
               <PlusCircle className="w-4 h-4 text-[#00A2E8]" />
@@ -1781,6 +1935,20 @@ export function DashboardPage({
           >
             <Download className="w-4 h-4 text-[#00A2E8]" />
             Ekspor CSV
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportPdf}
+            disabled={exportingPdf || loading}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0F172A] bg-white hover:bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+          >
+            {exportingPdf ? (
+              <Loader2 className="w-4 h-4 animate-spin text-[#00A2E8]" />
+            ) : (
+              <FileText className="w-4 h-4 text-[#00A2E8]" />
+            )}
+            Ekspor PDF
           </button>
 
           <button
@@ -2003,8 +2171,14 @@ export function DashboardPage({
           )}
           <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-[#64748B]">
             <span>
-              {rangePengeluaran.length} catatan kas keluar
-              {metrics.totalWaste > 0 ? ` · Waste ${formatRupiah(metrics.totalWaste)}` : ''}
+              {rangePengeluaran.length} catatan
+              {metrics.totalPengeluaran > 0
+                ? ` · Cash ${formatRupiah(metrics.totalPengeluaranCash)} · QRIS ${formatRupiah(
+                    metrics.totalPengeluaranQris
+                  )}`
+                : metrics.totalWaste > 0
+                  ? ` · Waste ${formatRupiah(metrics.totalWaste)}`
+                  : ''}
             </span>
             <span className="font-semibold text-[#0077AD] whitespace-nowrap no-print">
               Lihat histori →
@@ -2841,7 +3015,7 @@ export function DashboardPage({
                 {userId && (
                   <button
                     type="button"
-                    onClick={() => setExpenseOpen(true)}
+                    onClick={openAddExpenseModal}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors whitespace-nowrap"
                   >
                     <PlusCircle className="w-4 h-4" />
@@ -2853,7 +3027,7 @@ export function DashboardPage({
 
             {/* Summary & Category Breakdown */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-3">
+              <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl p-4">
                   <span className="text-xs font-medium text-[#475569] block">
                     Total Pengeluaran Ditampilkan
@@ -2883,9 +3057,39 @@ export function DashboardPage({
                       : `Khusus kategori ${expenseCategoryFilter}`}
                   </span>
                 </div>
+
+                <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-emerald-800">
+                      Total Pengeluaran Cash
+                    </span>
+                    <Banknote className="w-4 h-4 text-emerald-600 shrink-0" />
+                  </div>
+                  <span className="mt-1.5 text-lg font-bold font-mono tabular-nums text-emerald-900 block">
+                    {formatRupiah(expenseMethodSummary.cashTotal)}
+                  </span>
+                  <span className="text-[11px] text-emerald-700 mt-1 block">
+                    {formatNumber(expenseMethodSummary.cashCount)} catatan · memotong saldo kas tunai
+                  </span>
+                </div>
+
+                <div className="bg-sky-50/70 border border-sky-200 rounded-xl p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#0077AD]">
+                      Total Pengeluaran QRIS
+                    </span>
+                    <QrCode className="w-4 h-4 text-[#00A2E8] shrink-0" />
+                  </div>
+                  <span className="mt-1.5 text-lg font-bold font-mono tabular-nums text-[#0F172A] block">
+                    {formatRupiah(expenseMethodSummary.qrisTotal)}
+                  </span>
+                  <span className="text-[11px] text-[#0077AD] mt-1 block">
+                    {formatNumber(expenseMethodSummary.qrisCount)} catatan · memotong saldo QRIS
+                  </span>
+                </div>
               </div>
 
-              <div className="lg:col-span-8 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl p-4 space-y-3">
+              <div className="lg:col-span-7 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <PieChart className="w-4 h-4 text-[#00A2E8]" />
@@ -2893,47 +3097,87 @@ export function DashboardPage({
                       Ringkasan &amp; Filter Kategori Kas Keluar
                     </h3>
                   </div>
-                  {expenseCategoryFilter !== 'ALL' && (
+                  <div className="flex flex-wrap items-center gap-1 p-0.5 bg-white border border-[#DCE7F0] rounded-lg no-print">
+                    <button
+                      type="button"
+                      onClick={() => setExpenseMethodFilter('ALL')}
+                      className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                        expenseMethodFilter === 'ALL'
+                          ? 'bg-[#0F172A] text-white'
+                          : 'text-[#475569] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      Semua ({expenseMethodSummary.countAll})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExpenseMethodFilter('Cash')}
+                      className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                        expenseMethodFilter === 'Cash'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-[#475569] hover:text-emerald-700'
+                      }`}
+                    >
+                      Cash ({expenseMethodSummary.cashCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExpenseMethodFilter('QRIS')}
+                      className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                        expenseMethodFilter === 'QRIS'
+                          ? 'bg-[#00A2E8] text-white'
+                          : 'text-[#475569] hover:text-[#0077AD]'
+                      }`}
+                    >
+                      QRIS ({expenseMethodSummary.qrisCount})
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 no-print">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => setExpenseCategoryFilter('ALL')}
-                      className="text-xs font-semibold text-[#0077AD] hover:underline no-print"
-                    >
-                      Tampilkan Semua Kategori
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5 no-print">
-                  <button
-                    type="button"
-                    onClick={() => setExpenseCategoryFilter('ALL')}
-                    className={`px-3 py-1 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                      expenseCategoryFilter === 'ALL'
-                        ? 'bg-[#0F172A] text-white'
-                        : 'bg-white text-[#475569] hover:text-[#0F172A] border border-[#DCE7F0]'
-                    }`}
-                  >
-                    Semua ({filteredPengeluaran.length})
-                  </button>
-                  {expenseCategorySummary.map((cat) => (
-                    <button
-                      key={cat.kategori}
-                      type="button"
-                      onClick={() =>
-                        setExpenseCategoryFilter((prev) =>
-                          prev === cat.kategori ? 'ALL' : cat.kategori
-                        )
-                      }
                       className={`px-3 py-1 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                        expenseCategoryFilter === cat.kategori
-                          ? 'bg-[#00A2E8] text-white'
+                        expenseCategoryFilter === 'ALL'
+                          ? 'bg-[#0F172A] text-white'
                           : 'bg-white text-[#475569] hover:text-[#0F172A] border border-[#DCE7F0]'
                       }`}
                     >
-                      {cat.kategori} ({cat.count})
+                      Semua ({filteredPengeluaran.length})
                     </button>
-                  ))}
+                    {expenseCategorySummary.map((cat) => (
+                      <button
+                        key={cat.kategori}
+                        type="button"
+                        onClick={() =>
+                          setExpenseCategoryFilter((prev) =>
+                            prev === cat.kategori ? 'ALL' : cat.kategori
+                          )
+                        }
+                        className={`px-3 py-1 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                          expenseCategoryFilter === cat.kategori
+                            ? 'bg-[#00A2E8] text-white'
+                            : 'bg-white text-[#475569] hover:text-[#0F172A] border border-[#DCE7F0]'
+                        }`}
+                      >
+                        {cat.kategori} ({cat.count})
+                      </button>
+                    ))}
+                  </div>
+                  {(expenseCategoryFilter !== 'ALL' || expenseMethodFilter !== 'ALL') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExpenseCategoryFilter('ALL');
+                        setExpenseMethodFilter('ALL');
+                      }}
+                      className="text-xs font-semibold text-[#0077AD] hover:underline"
+                    >
+                      Reset Filter
+                    </button>
+                  )}
                 </div>
 
                 {expenseCategorySummary.length === 0 ? (
@@ -2986,7 +3230,7 @@ export function DashboardPage({
                     <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
                       <th className="py-3 px-5 whitespace-nowrap">Waktu</th>
                       <th className="py-3 px-4 whitespace-nowrap">Kategori</th>
-                      <th className="py-3 px-4 whitespace-nowrap">Keterangan</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Keterangan &amp; Sumber Dana</th>
                       <th className="py-3 px-4 whitespace-nowrap">Kasir / Petugas</th>
                       <th className="py-3 px-4 text-right whitespace-nowrap">Nominal</th>
                       <th className="py-3 px-5 text-right whitespace-nowrap no-print">Aksi</th>
@@ -3001,7 +3245,7 @@ export function DashboardPage({
                           <td className="py-3.5 px-4"><div className="h-4 w-48 bg-[#E4EDF5] rounded" /></td>
                           <td className="py-3.5 px-4"><div className="h-4 w-24 bg-[#E4EDF5] rounded" /></td>
                           <td className="py-3.5 px-4"><div className="h-4 w-24 bg-[#E4EDF5] rounded ml-auto" /></td>
-                          <td className="py-3.5 px-5"><div className="h-6 w-8 bg-[#E4EDF5] rounded ml-auto" /></td>
+                          <td className="py-3.5 px-5"><div className="h-6 w-14 bg-[#E4EDF5] rounded ml-auto" /></td>
                         </tr>
                       ))
                     ) : displayedPengeluaran.length === 0 ? (
@@ -3012,14 +3256,17 @@ export function DashboardPage({
                             Belum ada histori pengeluaran kas
                           </p>
                           <p className="text-xs text-[#64748B] mt-1 max-w-md mx-auto">
-                            {expenseCategoryFilter !== 'ALL' || expenseSearch || globalSearch
+                            {expenseCategoryFilter !== 'ALL' ||
+                            expenseMethodFilter !== 'ALL' ||
+                            expenseSearch ||
+                            globalSearch
                               ? 'Tidak ada catatan pengeluaran kas yang cocok dengan filter aktif.'
                               : 'Catat pengeluaran operasional, gaji, atau kulakan bahan baku agar laporan laba bersih tercatat akurat.'}
                           </p>
                           {userId && (
                             <button
                               type="button"
-                              onClick={() => setExpenseOpen(true)}
+                              onClick={openAddExpenseModal}
                               className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors no-print"
                             >
                               <PlusCircle className="w-4 h-4" />
@@ -3031,6 +3278,7 @@ export function DashboardPage({
                     ) : (
                       displayedPengeluaran.map((exp) => {
                         const category = getExpenseCategory(exp);
+                        const paymentMethod = getExpensePaymentMethod(exp);
                         const linkedShift = exp.shift_id ? shiftByIdMap.get(exp.shift_id) : undefined;
                         return (
                           <tr key={exp.id} className="hover:bg-[#F4F8FB] transition-colors">
@@ -3047,7 +3295,21 @@ export function DashboardPage({
                               </span>
                             </td>
                             <td className="py-3 px-4 text-[#0F172A] font-medium">
-                              <span>{exp.keterangan || '-'}</span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span>{exp.keterangan || '-'}</span>
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold border rounded-md whitespace-nowrap ${getExpensePaymentBadgeClass(
+                                    paymentMethod
+                                  )}`}
+                                >
+                                  {paymentMethod === 'QRIS' ? (
+                                    <QrCode className="w-3 h-3" />
+                                  ) : (
+                                    <Banknote className="w-3 h-3" />
+                                  )}
+                                  {paymentMethod}
+                                </span>
+                              </div>
                               {linkedShift && (
                                 <span className="block text-[11px] text-[#64748B] mt-0.5">
                                   Shift: {getShiftCashierName(linkedShift, karyawan)} (
@@ -3062,14 +3324,26 @@ export function DashboardPage({
                               -{formatRupiah(getExpenseAmount(exp))}
                             </td>
                             <td className="py-3 px-5 text-right whitespace-nowrap no-print">
-                              <button
-                                type="button"
-                                onClick={() => setDeleteExpenseTarget(exp)}
-                                aria-label={`Hapus pengeluaran ${exp.keterangan}`}
-                                className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditExpenseModal(exp)}
+                                  title="Edit pengeluaran"
+                                  aria-label={`Edit pengeluaran ${exp.keterangan}`}
+                                  className="p-1.5 text-[#475569] hover:text-[#0077AD] hover:bg-[#E8F7FE] rounded-lg transition-colors"
+                                >
+                                  <Edit3 className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteExpenseTarget(exp)}
+                                  title="Hapus pengeluaran"
+                                  aria-label={`Hapus pengeluaran ${exp.keterangan}`}
+                                  className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -3487,15 +3761,18 @@ export function DashboardPage({
             <div className="flex items-center justify-between px-6 py-4 border-b border-[#E6EEF5]">
               <div>
                 <h2 id="expense-modal-title" className="text-lg font-bold text-[#0F172A]">
-                  Catat Pengeluaran Kas
+                  {editingExpense ? 'Edit Pengeluaran Kas' : 'Catat Pengeluaran Kas'}
                 </h2>
                 <p className="text-xs text-[#64748B] mt-0.5">
-                  Tersimpan otomatis ke laporan keuangan toko
+                  Tersimpan otomatis ke laporan keuangan toko &amp; sinkron dengan Android POS
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setExpenseOpen(false)}
+                onClick={() => {
+                  setExpenseOpen(false);
+                  setEditingExpense(null);
+                }}
                 disabled={savingExpense}
                 aria-label="Tutup form pengeluaran"
                 className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB] transition-colors"
@@ -3506,6 +3783,38 @@ export function DashboardPage({
 
             <form onSubmit={handleSaveExpense}>
               <div className="p-6 space-y-4">
+                <div>
+                  <span className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    Metode Pembayaran / Sumber Dana
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl">
+                    <button
+                      type="button"
+                      onClick={() => setExpenseMetodeBayar('Cash')}
+                      className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs sm:text-sm font-semibold rounded-lg transition-colors ${
+                        expenseMetodeBayar === 'Cash'
+                          ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200'
+                          : 'text-[#475569] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      <Banknote className="w-4 h-4" />
+                      <span>Cash</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExpenseMetodeBayar('QRIS')}
+                      className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs sm:text-sm font-semibold rounded-lg transition-colors ${
+                        expenseMetodeBayar === 'QRIS'
+                          ? 'bg-white text-[#0077AD] shadow-xs border border-[#CBEAF9]'
+                          : 'text-[#475569] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      <QrCode className="w-4 h-4" />
+                      <span>QRIS</span>
+                    </button>
+                  </div>
+                </div>
+
                 <div>
                   <label htmlFor="exp-kategori" className="block text-sm font-medium text-[#0F172A] mb-1.5">
                     Kategori Pengeluaran
@@ -3521,6 +3830,9 @@ export function DashboardPage({
                         {cat.label}
                       </option>
                     ))}
+                    {!EXPENSE_CATEGORIES.some((c) => c.value === expenseKategori) && (
+                      <option value={expenseKategori}>{expenseKategori}</option>
+                    )}
                   </select>
                 </div>
 
@@ -3560,7 +3872,10 @@ export function DashboardPage({
               <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setExpenseOpen(false)}
+                  onClick={() => {
+                    setExpenseOpen(false);
+                    setEditingExpense(null);
+                  }}
                   disabled={savingExpense}
                   className="px-4 py-2 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD9E6] rounded-xl hover:bg-[#F4F8FB] transition-colors"
                 >
@@ -3572,7 +3887,7 @@ export function DashboardPage({
                   className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors disabled:opacity-60"
                 >
                   {savingExpense && <Loader2 className="w-4 h-4 animate-spin" />}
-                  Simpan Pengeluaran
+                  {editingExpense ? 'Simpan Perubahan' : 'Simpan Pengeluaran'}
                 </button>
               </div>
             </form>
@@ -4389,11 +4704,22 @@ export function DashboardPage({
                     {formatRupiah(activeShiftCashSummary.penjualanNonTunai)}
                   </span>
                 </div>
-                <div className="flex items-center justify-between text-[#475569]">
-                  <span>Pengeluaran Kas Shift</span>
-                  <span className="font-mono tabular-nums text-red-600">
-                    -{formatRupiah(activeShiftCashSummary.pengeluaranShift)}
-                  </span>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[#475569]">
+                    <span>Pengeluaran Kas Shift</span>
+                    <span className="font-mono tabular-nums text-red-600">
+                      -{formatRupiah(activeShiftCashSummary.pengeluaranShift)}
+                    </span>
+                  </div>
+                  {activeShiftCashSummary.pengeluaranQrisShift > 0 && (
+                    <div className="flex items-center justify-between text-[11px] text-[#64748B] pl-2">
+                      <span>
+                        Cash: {formatRupiah(activeShiftCashSummary.pengeluaranCashShift)} · QRIS:{' '}
+                        {formatRupiah(activeShiftCashSummary.pengeluaranQrisShift)}
+                      </span>
+                      <span>(QRIS tidak potong laci tunai)</span>
+                    </div>
+                  )}
                 </div>
                 <div className="flex items-center justify-between pt-2 border-t border-[#E6EEF5] font-semibold text-[#0F172A]">
                   <span>Kas Akhir Sistem</span>

@@ -407,3 +407,70 @@ export function downloadJsonBackup(payload: {
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+
+export interface AggregatedProductSale {
+  key: string;
+  nama: string;
+  kategori: string;
+  qty: number;
+  omzet: number;
+  hpp: number;
+  profit: number;
+}
+
+export function aggregateProductSales(
+  transaksiList: Transaksi[],
+  menus: MenuItem[]
+): AggregatedProductSale[] {
+  const prodMap = new Map<string, AggregatedProductSale>();
+
+  for (const trx of transaksiList) {
+    if (trx.is_void) continue;
+    const { items } = parseTransaksiItems(trx.items_json);
+    if (items.length === 0) continue;
+
+    const fin = computeTransaksiFinancials(trx);
+    const rawItemsOmzet = items.reduce((sum, it) => sum + Number(it.subtotal ?? 0), 0);
+
+    for (const item of items) {
+      const matchedMenu = menus.find(
+        (m) =>
+          (item.menu_id && m.id === item.menu_id) ||
+          (item.menu_local_id && m.local_id === item.menu_local_id) ||
+          m.nama.trim().toLowerCase() === item.nama.trim().toLowerCase()
+      );
+      const nama = (matchedMenu?.nama ?? item.nama ?? 'Menu').trim();
+      const kategori = (matchedMenu?.kategori || 'Umum').trim() || 'Umum';
+      const key = `${nama.toLowerCase()}::${kategori.toLowerCase()}`;
+      const qty = Math.max(0, Number(item.qty ?? 0));
+      const itemOmzet = Number(item.subtotal ?? item.harga * qty);
+
+      let itemHpp = 0;
+      if (item.hpp !== undefined && Number.isFinite(item.hpp)) {
+        itemHpp = Math.max(0, Number(item.hpp)) * qty;
+      } else if (matchedMenu && Number(matchedMenu.hpp ?? 0) > 0) {
+        itemHpp = Number(matchedMenu.hpp) * qty;
+      } else if (fin.totalHpp > 0 && rawItemsOmzet > 0) {
+        itemHpp = (fin.totalHpp * itemOmzet) / rawItemsOmzet;
+      }
+
+      const existing = prodMap.get(key) ?? {
+        key,
+        nama,
+        kategori,
+        qty: 0,
+        omzet: 0,
+        hpp: 0,
+        profit: 0,
+      };
+      existing.qty += qty;
+      existing.omzet += itemOmzet;
+      existing.hpp += itemHpp;
+      existing.profit += itemOmzet - itemHpp;
+      prodMap.set(key, existing);
+    }
+  }
+
+  return Array.from(prodMap.values());
+}
+

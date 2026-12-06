@@ -15,6 +15,7 @@ import {
 import {
   adaptiveMutate,
   getErrorMessage,
+  getExpensePaymentMethod,
   isMenuAvailable,
   normalizeBahanBakuFields,
   supabase,
@@ -183,6 +184,7 @@ const normalizePengeluaranKas = (p: PengeluaranKas): PengeluaranKas => ({
     p.kategori ??
     'OPERASIONAL'
   ).trim(),
+  metode_bayar: getExpensePaymentMethod(p),
   jumlah: Number(p.jumlah ?? p.nominal ?? 0),
   oleh: (p.oleh ?? p.nama_kasir ?? 'Kasir').trim(),
   waktu: p.waktu ?? p.tanggal ?? p.created_at ?? null,
@@ -901,6 +903,8 @@ export default function App() {
             <DashboardPage
               userId={userId}
               storeName={profile?.nama_toko ?? undefined}
+              storeAddress={profile?.alamat_toko ?? undefined}
+              storePhone={profile?.telepon_toko ?? undefined}
               transaksi={transaksi}
               pengeluaranKas={pengeluaranKas}
               wasteLog={wasteLog}

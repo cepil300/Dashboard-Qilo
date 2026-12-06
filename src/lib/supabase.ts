@@ -515,6 +515,18 @@ export function resolveOrderNumber(record: OrderNumberFields | null | undefined)
   return fallbackId ?? '-';
 }
 
+export type ExpensePaymentMethod = 'Cash' | 'QRIS';
+
+export function normalizeExpensePaymentMethod(
+  raw: string | null | undefined
+): ExpensePaymentMethod {
+  const norm = (raw ?? '').trim().toUpperCase();
+  if (norm === 'QRIS' || norm.includes('QRIS') || norm === 'QR' || norm.includes('QR PAY')) {
+    return 'QRIS';
+  }
+  return 'Cash';
+}
+
 export interface PengeluaranKas {
   id: string;
   cloud_id?: string | null;
@@ -524,6 +536,10 @@ export interface PengeluaranKas {
   kategori_pengeluaran?: string | null;
   kategori_kas?: string | null;
   kategori?: string | null;
+  metode_bayar?: string | null;
+  metode_pembayaran?: string | null;
+  sumber_dana?: string | null;
+  metode?: string | null;
   keterangan: string;
   jumlah?: number | null;
   nominal?: number | null;
@@ -533,6 +549,12 @@ export interface PengeluaranKas {
   tanggal?: number | string | null;
   created_at?: string | null;
   updated_at?: string | null;
+}
+
+export function getExpensePaymentMethod(p: Partial<PengeluaranKas>): ExpensePaymentMethod {
+  return normalizeExpensePaymentMethod(
+    p.metode_bayar ?? p.metode_pembayaran ?? p.sumber_dana ?? p.metode
+  );
 }
 
 export interface WasteLog {
@@ -1157,6 +1179,7 @@ export async function catatPengeluaranKas(params: {
   kategori: string;
   keterangan: string;
   jumlah: number;
+  metodeBayar?: string | null;
   oleh?: string;
   waktu?: number;
   cloudId?: string;
@@ -1167,6 +1190,7 @@ export async function catatPengeluaranKas(params: {
   const localId = params.localId ?? generateLocalId();
   const waktu = params.waktu ?? Date.now();
   const nowIso = new Date().toISOString();
+  const metodeBayar = normalizeExpensePaymentMethod(params.metodeBayar);
 
   await adaptiveMutate(
     'insert',
@@ -1178,6 +1202,7 @@ export async function catatPengeluaranKas(params: {
       user_id: params.userId,
       ...(params.shiftId ? { shift_id: params.shiftId } : {}),
       kategori_pengeluaran: params.kategori.trim() || 'OPERASIONAL',
+      metode_bayar: metodeBayar,
       keterangan: params.keterangan.trim(),
       jumlah: Math.max(0, Math.round(params.jumlah)),
       oleh: params.oleh ?? 'Owner (Backoffice)',
@@ -1187,6 +1212,9 @@ export async function catatPengeluaranKas(params: {
     {
       aliasOverrides: {
         kategori_pengeluaran: 'kategori_kas',
+        metode_bayar: 'metode_pembayaran',
+        metode_pembayaran: 'sumber_dana',
+        sumber_dana: 'metode',
         jumlah: 'nominal',
         waktu: 'tanggal',
         oleh: 'nama_kasir',
