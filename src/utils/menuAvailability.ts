@@ -107,15 +107,26 @@ export function resolveHoldOrderCode(
   return generateDeterministicWebOrderCode(timestampSource);
 }
 
+export interface LimitingBahanInfo {
+  nama: string;
+  stok: number;
+  satuan: string;
+  possiblePortions: number;
+}
+
 export interface MenuAvailabilityInfo {
   isRacikan: boolean;
   isAvailable: boolean;
   isAvailableOnline: boolean;
   stokAktual: number;
+  rawStock: number;
   maxOnlineQty: number;
   availablePortions: number;
   hasRecipe: boolean;
   hasStockLimit: boolean;
+  recipeCount: number;
+  totalHppFromRecipe: number;
+  limitingBahan: LimitingBahanInfo | null;
 }
 
 export function getRecipesForMenu(menu: MenuItem, resepMenu: ResepMenu[]): ResepMenu[] {
@@ -129,15 +140,17 @@ export function getRecipesForMenu(menu: MenuItem, resepMenu: ResepMenu[]): Resep
   );
 }
 
-export function findBahanForRecipe(
+export function findBahanForRecipe<
+  T extends Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>
+>(
   recipe: {
     bahan_id?: string | null;
     bahan_baku_id?: string | null;
     bahan_local_id?: number | null;
     bahan_baku_local_id?: number | null;
   },
-  bahanBaku: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[]
-) {
+  bahanBaku: T[]
+): T | undefined {
   return bahanBaku.find(
     (item) =>
       (Boolean(recipe.bahan_id) &&
@@ -153,10 +166,17 @@ export function findBahanForRecipe(
   );
 }
 
+export type AvailabilityBahanInput = Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'> & {
+  nama?: string | null;
+  satuan?: string | null;
+  harga_modal_satuan?: number | null;
+  harga_beli_per_satuan?: number | null;
+};
+
 export function computeMenuAvailability(
   menu: MenuItem,
   resepMenu: ResepMenu[],
-  bahanBaku: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[]
+  bahanBaku: AvailabilityBahanInput[]
 ): MenuAvailabilityInfo {
   const isProdukJadi =
     typeof menu.is_produk_jadi === 'boolean'
@@ -164,18 +184,23 @@ export function computeMenuAvailability(
       : menu.pakai_resep === false;
 
   if (isProdukJadi) {
-    const stokAktual = Math.max(0, Math.floor(Number(menu.stok_langsung ?? menu.stok ?? 0)));
+    const rawStock = Number(menu.stok_langsung ?? menu.stok ?? 0);
+    const stokAktual = Math.max(0, Math.floor(rawStock));
     const maxOnlineQty = Math.max(0, Math.floor(stokAktual) - ONLINE_BUFFER_STOCK);
     const isAvailableOnline = maxOnlineQty > 0;
     return {
       isRacikan: false,
-      isAvailable: isAvailableOnline,
+      isAvailable: stokAktual > 0,
       isAvailableOnline,
       stokAktual,
+      rawStock: Number.isFinite(rawStock) ? rawStock : 0,
       maxOnlineQty,
       availablePortions: stokAktual,
       hasRecipe: false,
       hasStockLimit: true,
+      recipeCount: 0,
+      totalHppFromRecipe: Math.max(0, Math.round(Number(menu.hpp ?? menu.harga_modal ?? 0))),
+      limitingBahan: null,
     };
   }
 
@@ -186,15 +211,23 @@ export function computeMenuAvailability(
       isAvailable: true,
       isAvailableOnline: true,
       stokAktual: 9999,
+      rawStock: 9999,
       maxOnlineQty: 9999,
       availablePortions: 9999,
       hasRecipe: false,
       hasStockLimit: false,
+      recipeCount: 0,
+      totalHppFromRecipe: Math.max(0, Math.round(Number(menu.hpp ?? menu.harga_modal ?? 0))),
+      limitingBahan: null,
     };
   }
 
-  const aggregated = new Map<string, { stok: number; totalQty: number }>();
+  const aggregated = new Map<
+    string,
+    { stok: number; totalQty: number; nama: string; satuan: string }
+  >();
   let matchedAny = false;
+  let totalCostRaw = 0;
 
   for (const r of linkedRecipes) {
     const qty = Number(r.jumlah ?? r.jumlah_pakai ?? r.takaran ?? 0);
@@ -202,11 +235,20 @@ export function computeMenuAvailability(
     const bahan = findBahanForRecipe(r, bahanBaku);
     if (!bahan) continue;
     matchedAny = true;
+    const unitCost = Number(bahan.harga_modal_satuan ?? bahan.harga_beli_per_satuan ?? 0);
+    if (Number.isFinite(unitCost) && unitCost > 0) {
+      totalCostRaw += qty * unitCost;
+    }
     const prev = aggregated.get(bahan.id);
     if (prev) {
       prev.totalQty += qty;
     } else {
-      aggregated.set(bahan.id, { stok: Number(bahan.stok ?? 0), totalQty: qty });
+      aggregated.set(bahan.id, {
+        stok: Number(bahan.stok ?? 0),
+        totalQty: qty,
+        nama: (bahan.nama ?? 'Bahan').trim() || 'Bahan',
+        satuan: (bahan.satuan ?? 'unit').trim() || 'unit',
+      });
     }
   }
 
@@ -216,17 +258,30 @@ export function computeMenuAvailability(
       isAvailable: true,
       isAvailableOnline: true,
       stokAktual: 9999,
+      rawStock: 9999,
       maxOnlineQty: 9999,
       availablePortions: 9999,
       hasRecipe: false,
       hasStockLimit: false,
+      recipeCount: linkedRecipes.length,
+      totalHppFromRecipe: Math.max(0, Math.round(Number(menu.hpp ?? menu.harga_modal ?? 0))),
+      limitingBahan: null,
     };
   }
 
   let minPortions = Infinity;
-  for (const { stok, totalQty } of aggregated.values()) {
-    const p = stok > 0 && totalQty > 0 ? Math.floor(stok / totalQty) : 0;
-    if (p < minPortions) minPortions = p;
+  let limitingBahan: LimitingBahanInfo | null = null;
+  for (const entry of aggregated.values()) {
+    const p = entry.stok > 0 && entry.totalQty > 0 ? Math.floor(entry.stok / entry.totalQty) : 0;
+    if (p < minPortions) {
+      minPortions = p;
+      limitingBahan = {
+        nama: entry.nama,
+        stok: entry.stok,
+        satuan: entry.satuan,
+        possiblePortions: p,
+      };
+    }
   }
 
   const stokAktual = Number.isFinite(minPortions) ? Math.max(0, Math.floor(minPortions)) : 0;
@@ -234,13 +289,17 @@ export function computeMenuAvailability(
   const isAvailableOnline = maxOnlineQty > 0;
   return {
     isRacikan: true,
-    isAvailable: isAvailableOnline,
+    isAvailable: stokAktual > 0,
     isAvailableOnline,
     stokAktual,
+    rawStock: stokAktual,
     maxOnlineQty,
     availablePortions: stokAktual,
     hasRecipe: true,
     hasStockLimit: true,
+    recipeCount: linkedRecipes.length,
+    totalHppFromRecipe: Math.max(0, Math.round(totalCostRaw)),
+    limitingBahan,
   };
 }
 

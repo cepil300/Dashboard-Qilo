@@ -1,15 +1,20 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
   Boxes,
+  CheckCircle2,
+  ClipboardCheck,
+  Coffee,
   Download,
   Edit3,
   History,
+  ListChecks,
   Loader2,
   Package,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
   X,
@@ -23,9 +28,11 @@ import {
   generateCloudId,
   generateLocalId,
   getErrorMessage,
+  insertLogStok,
   normalizeBahanBakuFields,
   sesuaikanStokBahan,
   sesuaikanStokMenu,
+  supabase,
   updateRecordExact,
   type BahanBaku,
   type LogStok,
@@ -38,7 +45,7 @@ import {
   formatRupiah,
   getLowStockThreshold,
   getSortableTimeMs,
-  isLowStock,
+  normalizeTimestamp,
 } from '../utils/format';
 import { ConfirmModal } from './ConfirmModal';
 
@@ -54,8 +61,21 @@ interface InventoryPageProps {
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
+type InventorySubTab = 'bahan' | 'opname_massal' | 'mutasi' | 'produk_jadi';
+type StockFilterMode = 'all' | 'critical' | 'low' | 'empty';
+type BulkOpnameFilter = 'all' | 'filled' | 'diff' | 'critical';
+type LogActivityCategory = 'ALL' | 'MASUK' | 'KELUAR' | 'OPNAME' | 'KOREKSI';
+
 const UNIT_SUGGESTIONS = ['gram', 'ml', 'kg', 'liter', 'pcs', 'pack', 'botol', 'kaleng'];
 const PACKAGING_SUGGESTIONS = ['Botol', 'Pack', 'Dus', 'Karton', 'Kaleng', 'Box', 'Pouch'];
+const OPNAME_REASON_OPTIONS = [
+  'Audit Stok Rutin',
+  'Barang Rusak / Basi / Tumpah',
+  'Susut / Penyusutan Alami',
+  'Salah Input / Koreksi Pencatatan',
+  'Penyesuaian Selisih Offline',
+  'Lainnya',
+];
 
 interface BahanFormState {
   id: string | null;
@@ -99,27 +119,147 @@ function formatRupiahPrecise(amount: number | null | undefined): string {
   return `${sign}Rp ${rounded.toLocaleString('id-ID', { maximumFractionDigits: 2 })}`;
 }
 
+function getBahanThreshold(item: Pick<BahanBaku, 'satuan' | 'stok_minimum' | 'min_stok'>): number {
+  const customMin = Number(item.stok_minimum ?? item.min_stok ?? NaN);
+  if (Number.isFinite(customMin) && customMin >= 0) return customMin;
+  return getLowStockThreshold(item.satuan);
+}
+
+function isBahanCritical(item: BahanBaku): boolean {
+  return Number(item.stok ?? 0) <= getBahanThreshold(item);
+}
+
+function isBahanLowOnly(item: BahanBaku): boolean {
+  const stok = Number(item.stok ?? 0);
+  return stok > 0 && stok <= getBahanThreshold(item);
+}
+
+function isBahanEmptyOrMinus(item: BahanBaku): boolean {
+  return Number(item.stok ?? 0) <= 0;
+}
+
 function getLogDelta(log: LogStok): number {
   return Number(log.jumlah_perubahan ?? log.perubahan ?? 0);
 }
 
-function getLogActivity(log: LogStok): string {
+function getRawLogActivity(log: LogStok): string {
   return (log.jenis_aktivitas ?? log.tipe ?? 'PENYESUAIAN').trim();
 }
 
+function classifyLogActivity(log: LogStok): {
+  category: Exclude<LogActivityCategory, 'ALL'>;
+  label: string;
+  badgeClass: string;
+  raw: string;
+} {
+  const raw = getRawLogActivity(log);
+  const norm = raw.toUpperCase();
+  const delta = getLogDelta(log);
+
+  if (
+    norm.includes('OPNAME') ||
+    norm.includes('AUDIT') ||
+    norm.includes('STOCK_OPNAME') ||
+    norm.includes('STOK_OPNAME')
+  ) {
+    return {
+      category: 'OPNAME',
+      label: 'Stock Opname',
+      badgeClass: 'bg-indigo-50 border-indigo-200 text-indigo-700',
+      raw,
+    };
+  }
+
+  if (
+    norm.includes('MASUK') ||
+    norm.includes('RESTOCK') ||
+    norm.includes('BELANJA') ||
+    norm.includes('KULAKAN') ||
+    norm.includes('PEMBELIAN') ||
+    norm === 'IN'
+  ) {
+    return {
+      category: 'MASUK',
+      label: 'Restock / Masuk',
+      badgeClass: 'bg-emerald-50 border-emerald-200 text-emerald-700',
+      raw,
+    };
+  }
+
+  if (
+    norm.includes('TERJUAL') ||
+    norm.includes('KELUAR') ||
+    norm.includes('PENJUALAN') ||
+    norm.includes('TRANSAKSI') ||
+    norm.includes('RESEP') ||
+    norm.includes('PAKAI') ||
+    norm.includes('SALE') ||
+    norm === 'OUT'
+  ) {
+    return {
+      category: 'KELUAR',
+      label: 'Terjual / Keluar',
+      badgeClass: 'bg-rose-50 border-rose-200 text-rose-700',
+      raw,
+    };
+  }
+
+  if (norm.includes('WASTE') || norm.includes('RUSAK')) {
+    return {
+      category: 'KOREKSI',
+      label: 'Koreksi · Waste',
+      badgeClass: 'bg-amber-50 border-amber-200 text-amber-800',
+      raw,
+    };
+  }
+
+  if (norm.includes('VOID')) {
+    return {
+      category: 'KOREKSI',
+      label: 'Koreksi · Void',
+      badgeClass: 'bg-amber-50 border-amber-200 text-amber-800',
+      raw,
+    };
+  }
+
+  if (norm.includes('KOREKSI') || norm.includes('PENYESUAIAN') || norm.includes('ADJUST')) {
+    return {
+      category: 'KOREKSI',
+      label: 'Koreksi',
+      badgeClass: 'bg-amber-50 border-amber-200 text-amber-800',
+      raw,
+    };
+  }
+
+  return delta >= 0
+    ? {
+        category: 'MASUK',
+        label: 'Restock / Masuk',
+        badgeClass: 'bg-emerald-50 border-emerald-200 text-emerald-700',
+        raw,
+      }
+    : {
+        category: 'KOREKSI',
+        label: 'Koreksi',
+        badgeClass: 'bg-amber-50 border-amber-200 text-amber-800',
+        raw,
+      };
+}
+
 function getLogNote(log: LogStok): string {
-  return (log.catatan ?? log.keterangan ?? getLogActivity(log) ?? 'Perubahan stok').trim();
+  return (log.catatan ?? log.keterangan ?? getRawLogActivity(log) ?? 'Perubahan stok').trim();
 }
 
 function getLogTime(log: LogStok): number {
-  return getSortableTimeMs(log.waktu ?? log.tanggal ?? log.created_at);
+  return getSortableTimeMs(log.waktu ?? log.tanggal ?? log.created_at ?? log.updated_at);
 }
 
 function findBahanForLog(log: LogStok, list: BahanBaku[]): BahanBaku | undefined {
+  const logBahanId = log.bahan_id ?? log.bahan_baku_id ?? null;
   const logLocalId = log.bahan_local_id ?? log.bahan_baku_local_id ?? null;
   return list.find(
     (b) =>
-      (Boolean(log.bahan_id) && (b.id === log.bahan_id || b.cloud_id === log.bahan_id)) ||
+      (Boolean(logBahanId) && (b.id === logBahanId || b.cloud_id === logBahanId)) ||
       (logLocalId !== null && logLocalId !== undefined && b.local_id === logLocalId) ||
       (Boolean(log.nama_item) &&
         (b.nama || '').trim().toLowerCase() === (log.nama_item || '').trim().toLowerCase())
@@ -129,21 +269,29 @@ function findBahanForLog(log: LogStok, list: BahanBaku[]): BahanBaku | undefined
 function formatLogQuantityDisplay(
   log: LogStok,
   bahanList: BahanBaku[]
-): { baseText: string; packagingText: string | null } {
+): { baseText: string; packagingText: string | null; satuan: string } {
   const delta = getLogDelta(log);
   const matchedBahan = findBahanForLog(log, bahanList);
-  const satuan = (log.satuan || matchedBahan?.satuan || '').trim();
-  const baseText = `${delta >= 0 ? '+' : ''}${formatNumber(delta)}${satuan ? ` ${satuan}` : ''}`;
+  const satuan = (log.satuan || matchedBahan?.satuan || (log.menu_id ? 'pcs' : '')).trim();
+  const sign = delta > 0 ? '+' : '';
+  const baseText = `${sign}${formatNumber(delta)}${satuan ? ` ${satuan}` : ''}`;
 
   const qtyKemasan = Number(log.qty_kemasan ?? 0);
   const isiPerKemasan = Number(log.isi_per_kemasan ?? 0);
-  if (Number.isFinite(qtyKemasan) && qtyKemasan > 0 && Number.isFinite(isiPerKemasan) && isiPerKemasan > 0) {
+  if (
+    Number.isFinite(qtyKemasan) &&
+    qtyKemasan > 0 &&
+    Number.isFinite(isiPerKemasan) &&
+    isiPerKemasan > 0
+  ) {
     const namaKemasan = (matchedBahan?.nama_kemasan || '').trim() || 'Kemasan';
-    const packagingText = `${formatNumber(qtyKemasan)} ${namaKemasan} @ ${formatNumber(isiPerKemasan)}${satuan ? ` ${satuan}` : ''}`;
-    return { baseText, packagingText };
+    const packagingText = `${formatNumber(qtyKemasan)} ${namaKemasan} @ ${formatNumber(isiPerKemasan)}${
+      satuan ? ` ${satuan}` : ''
+    }`;
+    return { baseText, packagingText, satuan };
   }
 
-  return { baseText, packagingText: null };
+  return { baseText, packagingText: null, satuan };
 }
 
 export function InventoryPage({
@@ -157,22 +305,69 @@ export function InventoryPage({
   onManualRefresh,
   onNotify,
 }: InventoryPageProps) {
+  const [activeSubTab, setActiveSubTab] = useState<InventorySubTab>('bahan');
   const [searchQuery, setSearchQuery] = useState('');
-  const [stockFilter, setStockFilter] = useState<'all' | 'low'>('all');
+  const [stockFilter, setStockFilter] = useState<StockFilterMode>('all');
 
-  // Add / Edit modal
+  // Direct log_stok state for Mutasi tab (synced with Supabase & parent prop)
+  const [remoteLogs, setRemoteLogs] = useState<LogStok[] | null>(null);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+  const [logSearchQuery, setLogSearchQuery] = useState('');
+  const [logActivityFilter, setLogActivityFilter] = useState<LogActivityCategory>('ALL');
+
+  // Add / Edit Bahan modal
   const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState<BahanFormState>(EMPTY_BAHAN);
   const [savingForm, setSavingForm] = useState(false);
 
-  // Restock Cepat modal
-  const [restockTarget, setRestockTarget] = useState<BahanBaku | null>(null);
+  // Restock Bahan modal (supports both row-specific and global dropdown selection)
+  const [restockOpen, setRestockOpen] = useState(false);
+  const [restockBahanId, setRestockBahanId] = useState('');
   const [restockPakaiKemasan, setRestockPakaiKemasan] = useState(false);
   const [restockQtyKemasan, setRestockQtyKemasan] = useState('');
   const [restockQtyLangsung, setRestockQtyLangsung] = useState('');
+  const [restockCostMode, setRestockCostMode] = useState<'total' | 'unit'>('total');
   const [restockTotalHargaBeli, setRestockTotalHargaBeli] = useState('');
+  const [restockHargaSatuan, setRestockHargaSatuan] = useState('');
+  const [restockCatatan, setRestockCatatan] = useState('');
   const [catatKasKulakan, setCatatKasKulakan] = useState(false);
   const [savingRestock, setSavingRestock] = useState(false);
+
+  // Stock Opname Bahan modal (supports both row-specific and global dropdown selection)
+  const [opnameOpen, setOpnameOpen] = useState(false);
+  const [opnameBahanId, setOpnameBahanId] = useState('');
+  const [opnameActualInput, setOpnameActualInput] = useState('');
+  const [opnameReason, setOpnameReason] = useState(OPNAME_REASON_OPTIONS[0]);
+  const [opnameNote, setOpnameNote] = useState('');
+  const [savingOpname, setSavingOpname] = useState(false);
+
+  // Stock Opname Massal state
+  const [bulkOpnameTargetType, setBulkOpnameTargetType] = useState<'bahan' | 'produk_jadi'>('bahan');
+  const [bulkOpnameInputs, setBulkOpnameInputs] = useState<Record<string, string>>({});
+  const [bulkOpnameSearch, setBulkOpnameSearch] = useState('');
+  const [bulkOpnameFilter, setBulkOpnameFilter] = useState<BulkOpnameFilter>('all');
+  const [bulkOpnameReason, setBulkOpnameReason] = useState(OPNAME_REASON_OPTIONS[0]);
+  const [bulkOpnameNote, setBulkOpnameNote] = useState('');
+  const [bulkOpnameIncludeZero, setBulkOpnameIncludeZero] = useState(true);
+  const [savingBulkOpname, setSavingBulkOpname] = useState(false);
+  const [bulkOpnameProgress, setBulkOpnameProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+
+  // Produk Jadi Restock / Opname modals (inside Stok & Bahan Baku)
+  const [menuRestockTarget, setMenuRestockTarget] = useState<MenuItem | null>(null);
+  const [menuRestockQty, setMenuRestockQty] = useState('');
+  const [menuRestockCatatan, setMenuRestockCatatan] = useState('');
+  const [menuRestockCatatKas, setMenuRestockCatatKas] = useState(false);
+  const [menuRestockHarga, setMenuRestockHarga] = useState('');
+  const [savingMenuRestock, setSavingMenuRestock] = useState(false);
+
+  const [menuOpnameTarget, setMenuOpnameTarget] = useState<MenuItem | null>(null);
+  const [menuOpnameActual, setMenuOpnameActual] = useState('');
+  const [menuOpnameReason, setMenuOpnameReason] = useState(OPNAME_REASON_OPTIONS[0]);
+  const [menuOpnameNote, setMenuOpnameNote] = useState('');
+  const [savingMenuOpname, setSavingMenuOpname] = useState(false);
 
   // Delete confirmation
   const [deleteTarget, setDeleteTarget] = useState<BahanBaku | null>(null);
@@ -190,24 +385,112 @@ export function InventoryPage({
   const [wasteDeductStock, setWasteDeductStock] = useState(true);
   const [savingWaste, setSavingWaste] = useState(false);
 
+  const fetchFreshLogStok = useCallback(async () => {
+    if (!userId) return;
+    setLoadingLogs(true);
+    try {
+      const allRows: LogStok[] = [];
+      const pageSize = 1000;
+      for (let page = 0; page < 5; page += 1) {
+        const from = page * pageSize;
+        const to = from + pageSize - 1;
+        const { data, error } = await supabase
+          .from('log_stok')
+          .select('*')
+          .eq('user_id', userId)
+          .range(from, to);
+        if (error) throw error;
+        const batch = (data as LogStok[]) ?? [];
+        allRows.push(...batch);
+        if (batch.length < pageSize) break;
+      }
+
+      const normalized = allRows
+        .map((l) => ({
+          ...l,
+          bahan_local_id: l.bahan_local_id ?? l.bahan_baku_local_id ?? null,
+          qty_kemasan:
+            l.qty_kemasan !== undefined && l.qty_kemasan !== null ? Number(l.qty_kemasan) : null,
+          isi_per_kemasan:
+            l.isi_per_kemasan !== undefined && l.isi_per_kemasan !== null
+              ? Number(l.isi_per_kemasan)
+              : null,
+        }))
+        .sort((a, b) => getLogTime(b) - getLogTime(a));
+
+      setRemoteLogs(normalized);
+    } catch (err: unknown) {
+      onNotify('error', getErrorMessage(err, 'Gagal memuat riwayat mutasi stok dari server.'));
+    } finally {
+      setLoadingLogs(false);
+    }
+  }, [userId, onNotify]);
+
+  useEffect(() => {
+    if (activeSubTab === 'mutasi') {
+      void fetchFreshLogStok();
+    }
+  }, [activeSubTab, fetchFreshLogStok]);
+
+  // Keep remoteLogs aligned when parent logStok updates after mutations
+  useEffect(() => {
+    setRemoteLogs(null);
+  }, [logStok]);
+
+  const effectiveLogs = useMemo(() => {
+    const source = remoteLogs ?? logStok;
+    return [...source].sort((a, b) => {
+      const diff = getLogTime(b) - getLogTime(a);
+      if (diff !== 0) return diff;
+      return normalizeTimestamp(b.updated_at) - normalizeTimestamp(a.updated_at);
+    });
+  }, [remoteLogs, logStok]);
+
+  const produkJadiMenus = useMemo(
+    () => menus.filter((m) => m.is_produk_jadi || m.pakai_resep === false),
+    [menus]
+  );
+
   const summary = useMemo(() => {
     let totalAsset = 0;
-    let lowCount = 0;
+    let criticalCount = 0;
+    let lowOnlyCount = 0;
+    let emptyCount = 0;
+    let minusCount = 0;
+    let packagingCount = 0;
+
     for (const item of bahanBaku) {
       const stok = Number(item.stok ?? 0);
-      const harga = Number(item.harga_modal_satuan ?? 0);
+      const harga = Number(item.harga_modal_satuan ?? item.harga_beli_per_satuan ?? 0);
       totalAsset += stok * harga;
-      if (isLowStock(stok, item.satuan)) lowCount += 1;
+      if (item.pakai_kemasan) packagingCount += 1;
+      if (isBahanCritical(item)) criticalCount += 1;
+      if (isBahanLowOnly(item)) lowOnlyCount += 1;
+      if (isBahanEmptyOrMinus(item)) {
+        emptyCount += 1;
+        if (stok < 0) minusCount += 1;
+      }
     }
-    return { totalItems: bahanBaku.length, totalAsset, lowCount };
+
+    return {
+      totalItems: bahanBaku.length,
+      totalAsset,
+      criticalCount,
+      lowOnlyCount,
+      emptyCount,
+      minusCount,
+      packagingCount,
+      curahCount: bahanBaku.length - packagingCount,
+    };
   }, [bahanBaku]);
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return bahanBaku.filter((item) => {
-      if (stockFilter === 'low' && !isLowStock(item.stok, item.satuan)) {
-        return false;
-      }
+      if (stockFilter === 'critical' && !isBahanCritical(item)) return false;
+      if (stockFilter === 'low' && !isBahanLowOnly(item)) return false;
+      if (stockFilter === 'empty' && !isBahanEmptyOrMinus(item)) return false;
+
       if (!q) return true;
       return (
         (item.nama || '').toLowerCase().includes(q) ||
@@ -217,25 +500,354 @@ export function InventoryPage({
     });
   }, [bahanBaku, searchQuery, stockFilter]);
 
-  const recentLogs = useMemo(() => logStok.slice(0, 15), [logStok]);
+  const filteredProdukJadi = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return produkJadiMenus.filter((m) => {
+      const stok = Number(m.stok_langsung ?? m.stok ?? 0);
+      if (stockFilter === 'critical' && stok > 5) return false;
+      if (stockFilter === 'low' && (stok <= 0 || stok > 5)) return false;
+      if (stockFilter === 'empty' && stok > 0) return false;
+      if (!q) return true;
+      return (
+        (m.nama || '').toLowerCase().includes(q) ||
+        (m.kategori || '').toLowerCase().includes(q)
+      );
+    });
+  }, [produkJadiMenus, searchQuery, stockFilter]);
+
+  const filteredLogs = useMemo(() => {
+    const q = logSearchQuery.trim().toLowerCase();
+    return effectiveLogs.filter((log) => {
+      const classified = classifyLogActivity(log);
+      if (logActivityFilter !== 'ALL' && classified.category !== logActivityFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const matchedBahan = findBahanForLog(log, bahanBaku);
+      const nama = (log.nama_item || matchedBahan?.nama || '').toLowerCase();
+      const note = getLogNote(log).toLowerCase();
+      const oleh = (log.oleh || '').toLowerCase();
+      const ref = `${log.referensi ?? ''} ${log.no_order ?? ''}`.toLowerCase();
+      return (
+        nama.includes(q) ||
+        note.includes(q) ||
+        oleh.includes(q) ||
+        ref.includes(q) ||
+        classified.label.toLowerCase().includes(q)
+      );
+    });
+  }, [effectiveLogs, logSearchQuery, logActivityFilter, bahanBaku]);
+
+  const logCounts = useMemo(() => {
+    const counts = { ALL: effectiveLogs.length, MASUK: 0, KELUAR: 0, OPNAME: 0, KOREKSI: 0 };
+    for (const log of effectiveLogs) {
+      const { category } = classifyLogActivity(log);
+      counts[category] += 1;
+    }
+    return counts;
+  }, [effectiveLogs]);
 
   const negativeStockItems = useMemo(() => {
     const bahanNeg = bahanBaku
       .filter((item) => Number(item.stok ?? 0) < 0)
       .map((item) => ({
         key: `bahan-${item.id}`,
+        type: 'bahan' as const,
+        bahan: item,
         nama: item.nama,
+        satuan: item.satuan || 'unit',
         stok: Number(item.stok ?? 0),
       }));
-    const menuNeg = menus
-      .filter((m) => m.is_produk_jadi && Number(m.stok_langsung ?? 0) < 0)
+    const menuNeg = produkJadiMenus
+      .filter((m) => Number(m.stok_langsung ?? 0) < 0)
       .map((m) => ({
         key: `menu-${m.id}`,
+        type: 'menu' as const,
+        menu: m,
         nama: m.nama,
+        satuan: 'pcs',
         stok: Number(m.stok_langsung ?? 0),
       }));
     return [...bahanNeg, ...menuNeg];
-  }, [bahanBaku, menus]);
+  }, [bahanBaku, produkJadiMenus]);
+
+  const activeBulkTargetType: 'bahan' | 'produk_jadi' =
+    bulkOpnameTargetType === 'produk_jadi' && produkJadiMenus.length > 0 ? 'produk_jadi' : 'bahan';
+
+  const bulkOpnameItems = useMemo(() => {
+    if (activeBulkTargetType === 'produk_jadi') {
+      return produkJadiMenus.map((m) => {
+        const stokSistem = Number(m.stok_langsung ?? m.stok ?? 0);
+        const unitCost = Number(m.hpp ?? 0);
+        return {
+          key: `produk_jadi:${m.id}`,
+          type: 'produk_jadi' as const,
+          id: m.id,
+          localId: m.local_id ?? null,
+          nama: m.nama,
+          kategori: m.kategori || 'Produk Jadi',
+          satuan: 'pcs',
+          stokSistem,
+          unitCost,
+          threshold: 5,
+          isCritical: stokSistem <= 5,
+          pkg: null as ReturnType<typeof normalizeBahanBakuFields> | null,
+        };
+      });
+    }
+
+    return bahanBaku.map((b) => {
+      const stokSistem = Number(b.stok ?? 0);
+      const unitCost = Number(b.harga_modal_satuan ?? b.harga_beli_per_satuan ?? 0);
+      const threshold = getBahanThreshold(b);
+      return {
+        key: `bahan:${b.id}`,
+        type: 'bahan' as const,
+        id: b.id,
+        localId: b.local_id ?? null,
+        nama: b.nama,
+        kategori: `Batas min: > ${formatNumber(threshold)} ${b.satuan}`,
+        satuan: b.satuan || 'unit',
+        stokSistem,
+        unitCost,
+        threshold,
+        isCritical: isBahanCritical(b),
+        pkg: normalizeBahanBakuFields(b),
+      };
+    });
+  }, [activeBulkTargetType, bahanBaku, produkJadiMenus]);
+
+  const bulkOpnameEvaluated = useMemo(() => {
+    return bulkOpnameItems.map((item) => {
+      const rawInput = bulkOpnameInputs[item.key] ?? '';
+      const trimmed = rawInput.trim();
+      const parsed = Number(trimmed);
+      const isFilled = trimmed !== '' && Number.isFinite(parsed);
+      const stokAktual = isFilled ? parsed : item.stokSistem;
+      const selisih = isFilled ? stokAktual - item.stokSistem : 0;
+      const hasDiff = isFilled && Math.abs(selisih) > 1e-6;
+      const dampakNilai = hasDiff ? selisih * item.unitCost : 0;
+
+      return {
+        ...item,
+        rawInput,
+        isFilled,
+        stokAktual,
+        selisih,
+        hasDiff,
+        dampakNilai,
+      };
+    });
+  }, [bulkOpnameItems, bulkOpnameInputs]);
+
+  const bulkOpnameSummary = useMemo(() => {
+    let filledCount = 0;
+    let diffCount = 0;
+    let surplusCount = 0;
+    let deficitCount = 0;
+    let zeroDiffCount = 0;
+    let criticalCount = 0;
+    let netValueImpact = 0;
+
+    const actionableItems: typeof bulkOpnameEvaluated = [];
+
+    for (const row of bulkOpnameEvaluated) {
+      if (row.isCritical) criticalCount += 1;
+      if (!row.isFilled) continue;
+
+      filledCount += 1;
+      if (row.hasDiff) {
+        diffCount += 1;
+        if (row.selisih > 0) surplusCount += 1;
+        else deficitCount += 1;
+        netValueImpact += row.dampakNilai;
+        actionableItems.push(row);
+      } else {
+        zeroDiffCount += 1;
+        if (bulkOpnameIncludeZero) {
+          actionableItems.push(row);
+        }
+      }
+    }
+
+    return {
+      totalItems: bulkOpnameEvaluated.length,
+      filledCount,
+      diffCount,
+      surplusCount,
+      deficitCount,
+      zeroDiffCount,
+      criticalCount,
+      netValueImpact,
+      actionableItems,
+    };
+  }, [bulkOpnameEvaluated, bulkOpnameIncludeZero]);
+
+  const filteredBulkOpnameRows = useMemo(() => {
+    const q = bulkOpnameSearch.trim().toLowerCase();
+    return bulkOpnameEvaluated.filter((row) => {
+      if (bulkOpnameFilter === 'filled' && !row.isFilled) return false;
+      if (bulkOpnameFilter === 'diff' && !row.hasDiff) return false;
+      if (bulkOpnameFilter === 'critical' && !row.isCritical) return false;
+
+      if (!q) return true;
+      return (
+        row.nama.toLowerCase().includes(q) ||
+        row.satuan.toLowerCase().includes(q) ||
+        row.kategori.toLowerCase().includes(q) ||
+        Boolean(row.pkg?.pakai_kemasan && row.pkg.nama_kemasan.toLowerCase().includes(q))
+      );
+    });
+  }, [bulkOpnameEvaluated, bulkOpnameSearch, bulkOpnameFilter]);
+
+  const handleBulkOpnameInputChange = (key: string, value: string) => {
+    setBulkOpnameInputs((prev) => ({
+      ...prev,
+      [key]: value,
+    }));
+  };
+
+  const handleBulkFillAllSystem = () => {
+    if (filteredBulkOpnameRows.length === 0) return;
+    setBulkOpnameInputs((prev) => {
+      const next = { ...prev };
+      for (const row of filteredBulkOpnameRows) {
+        next[row.key] = String(row.stokSistem);
+      }
+      return next;
+    });
+    onNotify(
+      'info',
+      `${filteredBulkOpnameRows.length} item diisi sama dengan stok sistem. Silakan ubah item yang memiliki selisih fisik.`
+    );
+  };
+
+  const handleBulkClearInputs = () => {
+    const prefix = `${activeBulkTargetType}:`;
+    setBulkOpnameInputs((prev) => {
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) next[k] = v;
+      }
+      return next;
+    });
+  };
+
+  const handleSaveBulkOpname = async () => {
+    const targets = bulkOpnameSummary.actionableItems;
+    if (targets.length === 0) {
+      onNotify(
+        'error',
+        bulkOpnameSummary.filledCount === 0
+          ? 'Isi stok fisik aktual minimal pada 1 baris sebelum menyimpan.'
+          : 'Tidak ada item dengan selisih stok untuk disimpan. Centang opsi catat selisih 0 jika ingin mencatat audit sesuai.'
+      );
+      return;
+    }
+
+    const detail = bulkOpnameNote.trim();
+    const baseNote =
+      activeBulkTargetType === 'produk_jadi'
+        ? `Stock Opname Massal Produk (${bulkOpnameReason})`
+        : `Stock Opname Massal (${bulkOpnameReason})`;
+    const keterangan = detail ? `${baseNote}: ${detail}` : baseNote;
+
+    setSavingBulkOpname(true);
+    setBulkOpnameProgress({ current: 0, total: targets.length });
+
+    const succeededKeys = new Set<string>();
+    const errors: string[] = [];
+
+    try {
+      for (let i = 0; i < targets.length; i += 1) {
+        const row = targets[i];
+        setBulkOpnameProgress({ current: i + 1, total: targets.length });
+        try {
+          if (row.type === 'bahan') {
+            if (row.hasDiff) {
+              await sesuaikanStokBahan({
+                userId,
+                bahanId: row.id,
+                delta: row.selisih,
+                jenisAktivitas: 'STOCK_OPNAME',
+                cloudId: generateCloudId(),
+                keterangan,
+              });
+            } else {
+              await insertLogStok({
+                userId,
+                bahanId: row.id,
+                bahanLocalId: row.localId,
+                namaItem: row.nama,
+                satuan: row.satuan,
+                jenisAktivitas: 'STOCK_OPNAME',
+                jumlahPerubahan: 0,
+                stokSebelum: row.stokSistem,
+                stokSesudah: row.stokAktual,
+                oleh: 'Owner (Backoffice)',
+                keterangan: `${keterangan} · Stok fisik sesuai`,
+              });
+            }
+          } else if (row.hasDiff) {
+            await sesuaikanStokMenu({
+              userId,
+              menuId: row.id,
+              delta: row.selisih,
+              jenisAktivitas: 'STOCK_OPNAME',
+              cloudId: generateCloudId(),
+              keterangan,
+            });
+          } else {
+            await insertLogStok({
+              userId,
+              menuId: row.id,
+              menuLocalId: row.localId,
+              namaItem: row.nama,
+              satuan: 'pcs',
+              jenisAktivitas: 'STOCK_OPNAME',
+              jumlahPerubahan: 0,
+              stokSebelum: row.stokSistem,
+              stokSesudah: row.stokAktual,
+              oleh: 'Owner (Backoffice)',
+              keterangan: `${keterangan} · Stok fisik sesuai`,
+            });
+          }
+          succeededKeys.add(row.key);
+        } catch (err: unknown) {
+          errors.push(`${row.nama}: ${getErrorMessage(err, 'Gagal menyimpan')}`);
+        }
+      }
+
+      if (succeededKeys.size > 0) {
+        setBulkOpnameInputs((prev) => {
+          const next = { ...prev };
+          for (const key of succeededKeys) {
+            delete next[key];
+          }
+          return next;
+        });
+        await onRefresh();
+      }
+
+      if (errors.length === 0) {
+        onNotify(
+          'success',
+          `Stock opname massal selesai! ${succeededKeys.size} item berhasil disesuaikan & dicatat ke log stok.`
+        );
+        setBulkOpnameNote('');
+      } else if (succeededKeys.size > 0) {
+        onNotify(
+          'info',
+          `${succeededKeys.size} item tersimpan, ${errors.length} gagal (${errors[0]}). Item yang gagal masih tersimpan di input untuk dicoba ulang.`
+        );
+      } else {
+        onNotify('error', errors[0] || 'Gagal menyimpan stock opname massal.');
+      }
+    } finally {
+      setSavingBulkOpname(false);
+      setBulkOpnameProgress(null);
+    }
+  };
 
   const formPreview = useMemo(() => {
     const satuanLabel = form.satuan.trim() || 'pcs';
@@ -292,8 +904,7 @@ export function InventoryPage({
   }, [form]);
 
   const handleExportStockCsv = () => {
-    const produkJadi = menus.filter((m) => m.is_produk_jadi || m.pakai_resep === false);
-    if (bahanBaku.length === 0 && produkJadi.length === 0) {
+    if (bahanBaku.length === 0 && produkJadiMenus.length === 0) {
       onNotify('info', 'Belum ada data stok bahan baku atau produk jadi untuk diekspor.');
       return;
     }
@@ -303,8 +914,9 @@ export function InventoryPage({
       'Nama Item',
       'Sisa Stok',
       'Satuan',
+      'Batas Minimum',
       'Mode Kemasan',
-      'Harga Modal / Satuan (Rp)',
+      'Harga Modal WAC / Satuan (Rp)',
       'Nilai Aset (Rp)',
       'Status Stok',
     ];
@@ -313,6 +925,7 @@ export function InventoryPage({
     for (const item of bahanBaku) {
       const stok = Number(item.stok ?? 0);
       const modal = Number(item.harga_modal_satuan ?? 0);
+      const threshold = getBahanThreshold(item);
       const kemasanInfo =
         item.pakai_kemasan && item.isi_per_kemasan > 1
           ? `1 ${item.nama_kemasan || 'Kemasan'} = ${formatNumber(item.isi_per_kemasan)} ${item.satuan}`
@@ -320,14 +933,17 @@ export function InventoryPage({
       const status =
         stok < 0
           ? 'Stok Minus (Selisih Offline)'
-          : isLowStock(stok, item.satuan)
-            ? 'Stok Menipis'
-            : 'Aman';
+          : stok === 0
+            ? 'Stok Habis'
+            : stok <= threshold
+              ? 'Stok Menipis'
+              : 'Aman';
       rows.push([
         'Bahan Baku',
         item.nama,
         stok,
         item.satuan || 'unit',
+        threshold,
         kemasanInfo,
         modal,
         Math.round(stok * modal),
@@ -335,16 +951,23 @@ export function InventoryPage({
       ]);
     }
 
-    for (const m of produkJadi) {
+    for (const m of produkJadiMenus) {
       const stok = Number(m.stok_langsung ?? 0);
       const hpp = Number(m.hpp ?? 0);
       const status =
-        stok < 0 ? 'Stok Minus (Selisih Offline)' : stok <= 5 ? 'Stok Menipis' : 'Aman';
+        stok < 0
+          ? 'Stok Minus (Selisih Offline)'
+          : stok === 0
+            ? 'Stok Habis'
+            : stok <= 5
+              ? 'Stok Menipis'
+              : 'Aman';
       rows.push([
         'Produk Jadi',
         m.nama,
         stok,
         'pcs',
+        5,
         'Produk Jadi',
         hpp,
         Math.round(stok * hpp),
@@ -358,41 +981,45 @@ export function InventoryPage({
   };
 
   const handleExportLogStokCsv = () => {
-    if (logStok.length === 0) {
-      onNotify('info', 'Belum ada riwayat pergerakan stok untuk diekspor.');
+    if (filteredLogs.length === 0) {
+      onNotify('info', 'Belum ada riwayat mutasi stok untuk diekspor.');
       return;
     }
 
     const headers = [
       'Waktu',
-      'Nama Item',
+      'Nama Bahan / Item',
       'Jenis Aktivitas',
-      'Perubahan',
+      'Perubahan Jumlah',
       'Detail Kemasan',
       'Stok Sebelum',
-      'Stok Sesudah',
+      'Stok Akhir',
       'Oleh',
-      'Catatan',
+      'Keterangan / Referensi',
     ];
 
-    const rows = logStok.map((log) => {
+    const rows = filteredLogs.map((log) => {
       const qtyDisplay = formatLogQuantityDisplay(log, bahanBaku);
+      const classified = classifyLogActivity(log);
+      const refText = [getLogNote(log), log.no_order || log.referensi ? `Ref: ${log.no_order || log.referensi}` : '']
+        .filter(Boolean)
+        .join(' · ');
       return [
         formatDateTime(getLogTime(log)),
-        log.nama_item || '-',
-        getLogActivity(log),
+        log.nama_item || findBahanForLog(log, bahanBaku)?.nama || '-',
+        classified.label,
         qtyDisplay.baseText,
         qtyDisplay.packagingText || '-',
         log.stok_sebelum ?? '-',
         log.stok_sesudah ?? '-',
         log.oleh || '-',
-        getLogNote(log),
+        refText,
       ];
     });
 
     const stamp = new Date().toISOString().slice(0, 10);
-    downloadCsv(`log-pergerakan-stok-qilo-${stamp}.csv`, headers, rows);
-    onNotify('success', `Berhasil mengekspor ${logStok.length} baris log stok ke CSV.`);
+    downloadCsv(`riwayat-mutasi-stok-qilo-${stamp}.csv`, headers, rows);
+    onNotify('success', `Berhasil mengekspor ${filteredLogs.length} baris mutasi stok ke CSV.`);
   };
 
   const openAddModal = () => {
@@ -435,7 +1062,9 @@ export function InventoryPage({
         const isi = Number.isFinite(isiNum) && isiNum > 0 ? isiNum : 1000;
         const curahStok = Number(prev.stok_curah);
         const hasCurahStok = prev.stok_curah.trim() !== '' && Number.isFinite(curahStok);
-        const derivedQty = hasCurahStok ? String(Number((curahStok / isi).toFixed(4))) : prev.qty_beli || '1';
+        const derivedQty = hasCurahStok
+          ? String(Number((curahStok / isi).toFixed(4)))
+          : prev.qty_beli || '1';
         const curahTotal =
           prev.curah_cost_mode === 'total'
             ? prev.total_harga_curah
@@ -452,7 +1081,6 @@ export function InventoryPage({
         };
       }
 
-      // Switching OFF -> Curah
       const isiNum = Number(prev.isi_per_kemasan);
       const isi = Number.isFinite(isiNum) && isiNum > 0 ? isiNum : 1;
       const qtyNum = Number(prev.qty_beli);
@@ -474,15 +1102,55 @@ export function InventoryPage({
     });
   };
 
-  const openRestockModal = (item: BahanBaku) => {
+  const applyRestockSelection = (item: BahanBaku) => {
     const normalizedPkg = normalizeBahanBakuFields(item);
-    setRestockTarget(item);
+    setRestockBahanId(item.id);
     setRestockPakaiKemasan(normalizedPkg.pakai_kemasan);
     setRestockQtyKemasan('');
     setRestockQtyLangsung('');
+    setRestockCostMode('total');
     setRestockTotalHargaBeli('');
+    setRestockHargaSatuan('');
+    setRestockCatatan('');
     setCatatKasKulakan(false);
   };
+
+  const openRestockModal = (target?: BahanBaku) => {
+    const chosen = target ?? bahanBaku[0];
+    if (!chosen) {
+      onNotify('info', 'Tambahkan minimal 1 bahan baku terlebih dahulu sebelum melakukan restock.');
+      return;
+    }
+    applyRestockSelection(chosen);
+    setRestockOpen(true);
+  };
+
+  const applyOpnameSelection = (item: BahanBaku) => {
+    setOpnameBahanId(item.id);
+    setOpnameActualInput(String(Number(item.stok ?? 0)));
+    setOpnameReason(OPNAME_REASON_OPTIONS[0]);
+    setOpnameNote('');
+  };
+
+  const openOpnameModal = (target?: BahanBaku) => {
+    const chosen = target ?? bahanBaku[0];
+    if (!chosen) {
+      onNotify('info', 'Belum ada bahan baku yang dapat dilakukan stock opname.');
+      return;
+    }
+    applyOpnameSelection(chosen);
+    setOpnameOpen(true);
+  };
+
+  const restockTarget = useMemo(
+    () => bahanBaku.find((b) => b.id === restockBahanId) ?? null,
+    [bahanBaku, restockBahanId]
+  );
+
+  const opnameTarget = useMemo(
+    () => bahanBaku.find((b) => b.id === opnameBahanId) ?? null,
+    [bahanBaku, opnameBahanId]
+  );
 
   const handleSaveBahan = async (e: FormEvent) => {
     e.preventDefault();
@@ -554,8 +1222,9 @@ export function InventoryPage({
             bahanId: String(updatedRow.id || form.id),
             delta,
             hargaModalBaru: hargaModal,
+            jenisAktivitas: delta >= 0 ? 'MASUK' : 'PENYESUAIAN',
             cloudId: generateCloudId(),
-            keterangan: `Penyesuaian stok "${nama}" dari Web Backoffice`,
+            keterangan: `Penyesuaian stok "${nama}" dari form Edit Bahan Baku`,
           });
         }
       } else {
@@ -573,6 +1242,24 @@ export function InventoryPage({
           isi_per_kemasan: pkgFields.isi_per_kemasan,
           updated_at: nowIso,
         });
+
+        if (stok > 0) {
+          await insertLogStok({
+            userId,
+            bahanId: targetId,
+            bahanLocalId: localId,
+            namaItem: nama,
+            satuan,
+            jenisAktivitas: 'MASUK',
+            jumlahPerubahan: stok,
+            stokSebelum: 0,
+            stokSesudah: stok,
+            qtyKemasan: pkgFields.pakai_kemasan ? formPreview.qty : null,
+            isiPerKemasan: pkgFields.pakai_kemasan ? pkgFields.isi_per_kemasan : null,
+            oleh: 'Owner (Backoffice)',
+            keterangan: `Stok awal bahan baku "${nama}"`,
+          });
+        }
       }
 
       await onRefresh();
@@ -594,25 +1281,40 @@ export function InventoryPage({
     if (!restockTarget) return null;
     const pkg = normalizeBahanBakuFields(restockTarget);
     const stokLama = Number(restockTarget.stok ?? 0);
-    const hargaModalLama = Math.max(0, Number(restockTarget.harga_modal_satuan ?? 0));
+    const hargaModalLama = Math.max(
+      0,
+      Number(restockTarget.harga_modal_satuan ?? restockTarget.harga_beli_per_satuan ?? 0)
+    );
     const isiPerKemasan = pkg.isi_per_kemasan > 0 ? pkg.isi_per_kemasan : 1;
     const namaKemasan = pkg.nama_kemasan || 'Kemasan';
 
     const qtyKemasan = Math.max(0, Number(restockQtyKemasan) || 0);
     const qtyLangsung = Math.max(0, Number(restockQtyLangsung) || 0);
-    const totalHargaBeliBaru = Math.max(0, Number(restockTotalHargaBeli) || 0);
-
     const totalStokMasuk = restockPakaiKemasan ? qtyKemasan * isiPerKemasan : qtyLangsung;
-    const stokLamaEfektif = Math.max(0, stokLama);
+
+    const inputTotal = Math.max(0, Number(restockTotalHargaBeli) || 0);
+    const inputUnit = Math.max(0, Number(restockHargaSatuan) || 0);
+    const totalHargaBeliBaru =
+      restockCostMode === 'total' ? inputTotal : totalStokMasuk * inputUnit;
+
+    const modalMasukSatuan =
+      totalStokMasuk > 0
+        ? Math.max(0, Number((totalHargaBeliBaru / totalStokMasuk).toFixed(2)))
+        : restockCostMode === 'unit'
+          ? inputUnit
+          : 0;
+
+    // Formula WAC selaras Android Qilo POS Kasir:
+    // jika stok_lama <= 0, gunakan harga beli baru;
+    // jika stok_lama > 0: ((stok_lama * harga_lama) + total_biaya_baru) / (stok_lama + qty_masuk)
     const wacRaw =
       totalStokMasuk > 0
-        ? (stokLamaEfektif * hargaModalLama + totalHargaBeliBaru) /
-          (stokLamaEfektif + totalStokMasuk)
+        ? stokLama <= 0
+          ? modalMasukSatuan
+          : (stokLama * hargaModalLama + totalHargaBeliBaru) / (stokLama + totalStokMasuk)
         : hargaModalLama;
     const wacBaru = Math.max(0, Number(wacRaw.toFixed(2)));
     const stokBaru = stokLama + totalStokMasuk;
-    const modalMasukSatuan =
-      totalStokMasuk > 0 ? Math.max(0, Number((totalHargaBeliBaru / totalStokMasuk).toFixed(2))) : 0;
 
     return {
       isItemPakaiKemasan: pkg.pakai_kemasan,
@@ -633,7 +1335,9 @@ export function InventoryPage({
     restockPakaiKemasan,
     restockQtyKemasan,
     restockQtyLangsung,
+    restockCostMode,
     restockTotalHargaBeli,
+    restockHargaSatuan,
   ]);
 
   const handleSaveRestock = async (e: FormEvent) => {
@@ -645,14 +1349,20 @@ export function InventoryPage({
         'error',
         restockPakaiKemasan
           ? `Qty beli ${restockPreview.namaKemasan} harus lebih dari 0.`
-          : 'Jumlah tambahan stok harus lebih dari 0.'
+          : 'Jumlah stok masuk harus lebih dari 0.'
       );
       return;
     }
 
-    const logNote = restockPakaiKemasan
-      ? `Kulakan ${formatNumber(restockPreview.qtyKemasan)} ${restockPreview.namaKemasan} (@ ${formatNumber(restockPreview.isiPerKemasan)} ${restockTarget.satuan})`
-      : `Kulakan ${restockTarget.nama} (+${formatNumber(restockPreview.totalStokMasuk)} ${restockTarget.satuan})`;
+    const supplierOrNote = restockCatatan.trim();
+    const baseNote = restockPakaiKemasan
+      ? `Restock ${formatNumber(restockPreview.qtyKemasan)} ${restockPreview.namaKemasan} (@ ${formatNumber(
+          restockPreview.isiPerKemasan
+        )} ${restockTarget.satuan})`
+      : `Restock ${restockTarget.nama} (+${formatNumber(restockPreview.totalStokMasuk)} ${
+          restockTarget.satuan
+        })`;
+    const logNote = supplierOrNote ? `${baseNote} · ${supplierOrNote}` : baseNote;
 
     setSavingRestock(true);
     try {
@@ -664,14 +1374,20 @@ export function InventoryPage({
         hargaModalBaru: restockPreview.wacBaru,
         qtyKemasan: restockPakaiKemasan ? restockPreview.qtyKemasan : null,
         isiPerKemasan: restockPakaiKemasan ? restockPreview.isiPerKemasan : null,
+        jenisAktivitas: 'MASUK',
         cloudId: restockCloudId,
         keterangan: logNote,
       });
 
       if (catatKasKulakan && restockPreview.totalHargaBeliBaru > 0) {
-        const kasNote = restockPakaiKemasan
-          ? `Kulakan ${restockTarget.nama} (${formatNumber(restockPreview.qtyKemasan)} ${restockPreview.namaKemasan} @ ${formatNumber(restockPreview.isiPerKemasan)} ${restockTarget.satuan})`
-          : `Kulakan ${restockTarget.nama} (+${formatNumber(restockPreview.totalStokMasuk)} ${restockTarget.satuan})`;
+        const kasBase = restockPakaiKemasan
+          ? `Belanja ${restockTarget.nama} (${formatNumber(restockPreview.qtyKemasan)} ${
+              restockPreview.namaKemasan
+            } @ ${formatNumber(restockPreview.isiPerKemasan)} ${restockTarget.satuan})`
+          : `Belanja ${restockTarget.nama} (+${formatNumber(restockPreview.totalStokMasuk)} ${
+              restockTarget.satuan
+            })`;
+        const kasNote = supplierOrNote ? `${kasBase} · ${supplierOrNote}` : kasBase;
 
         try {
           await catatPengeluaranKas({
@@ -690,15 +1406,237 @@ export function InventoryPage({
       }
 
       await onRefresh();
+      if (activeSubTab === 'mutasi') {
+        await fetchFreshLogStok();
+      }
       onNotify(
         'success',
-        `Stok "${restockTarget.nama}" bertambah +${formatNumber(restockPreview.totalStokMasuk)} ${restockTarget.satuan}.`
+        `Restock "${restockTarget.nama}" +${formatNumber(restockPreview.totalStokMasuk)} ${
+          restockTarget.satuan
+        } berhasil. Modal WAC diperbarui.`
       );
-      setRestockTarget(null);
+      setRestockOpen(false);
     } catch (err: unknown) {
       onNotify('error', getErrorMessage(err, 'Gagal memperbarui stok bahan.'));
     } finally {
       setSavingRestock(false);
+    }
+  };
+
+  const opnamePreview = useMemo(() => {
+    if (!opnameTarget) return null;
+    const stokSistem = Number(opnameTarget.stok ?? 0);
+    const parsedActual = Number(opnameActualInput);
+    const isValid = opnameActualInput.trim() !== '' && Number.isFinite(parsedActual);
+    const stokAktual = isValid ? parsedActual : stokSistem;
+    const selisih = stokAktual - stokSistem;
+    const unitCost = Number(
+      opnameTarget.harga_modal_satuan ?? opnameTarget.harga_beli_per_satuan ?? 0
+    );
+    const dampakNilai = selisih * unitCost;
+    const pkg = normalizeBahanBakuFields(opnameTarget);
+
+    return {
+      stokSistem,
+      stokAktual,
+      selisih,
+      isValid,
+      dampakNilai,
+      pkg,
+    };
+  }, [opnameTarget, opnameActualInput]);
+
+  const handleSaveOpname = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!opnameTarget || !opnamePreview || !opnamePreview.isValid) {
+      onNotify('error', 'Masukkan jumlah stok fisik aktual yang valid.');
+      return;
+    }
+
+    const detail = opnameNote.trim();
+    const keterangan = detail
+      ? `Stock Opname (${opnameReason}): ${detail}`
+      : `Stock Opname (${opnameReason})`;
+
+    setSavingOpname(true);
+    try {
+      const delta = opnamePreview.selisih;
+      if (Math.abs(delta) > 1e-6) {
+        await sesuaikanStokBahan({
+          userId,
+          bahanId: opnameTarget.id,
+          delta,
+          jenisAktivitas: 'STOCK_OPNAME',
+          cloudId: generateCloudId(),
+          keterangan,
+        });
+      } else {
+        await insertLogStok({
+          userId,
+          bahanId: opnameTarget.id,
+          bahanLocalId: opnameTarget.local_id ?? null,
+          namaItem: opnameTarget.nama,
+          satuan: opnameTarget.satuan,
+          jenisAktivitas: 'STOCK_OPNAME',
+          jumlahPerubahan: 0,
+          stokSebelum: opnamePreview.stokSistem,
+          stokSesudah: opnamePreview.stokAktual,
+          oleh: 'Owner (Backoffice)',
+          keterangan: `${keterangan} · Stok fisik sesuai`,
+        });
+      }
+
+      await onRefresh();
+      if (activeSubTab === 'mutasi') {
+        await fetchFreshLogStok();
+      }
+      onNotify(
+        'success',
+        Math.abs(delta) > 1e-6
+          ? `Stock opname "${opnameTarget.nama}" disimpan (selisih ${delta > 0 ? '+' : ''}${formatNumber(
+              delta
+            )} ${opnameTarget.satuan}).`
+          : `Stock opname "${opnameTarget.nama}" tercatat sesuai (${formatNumber(
+              opnamePreview.stokAktual
+            )} ${opnameTarget.satuan}).`
+      );
+      setOpnameOpen(false);
+    } catch (err: unknown) {
+      onNotify('error', getErrorMessage(err, 'Gagal menyimpan hasil stock opname.'));
+    } finally {
+      setSavingOpname(false);
+    }
+  };
+
+  // Produk Jadi handlers inside Stok & Bahan Baku
+  const openMenuRestockModal = (menu: MenuItem) => {
+    setMenuRestockTarget(menu);
+    setMenuRestockQty('');
+    setMenuRestockCatatan('');
+    setMenuRestockCatatKas(false);
+    setMenuRestockHarga(String(Math.max(0, Number(menu.hpp ?? 0))));
+  };
+
+  const handleSaveMenuRestock = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!menuRestockTarget) return;
+    const qty = Math.max(0, Number(menuRestockQty) || 0);
+    if (qty <= 0) {
+      onNotify('error', 'Jumlah tambahan stok harus lebih dari 0.');
+      return;
+    }
+
+    const extraNote = menuRestockCatatan.trim();
+    const logNote = extraNote
+      ? `Restock produk jadi "${menuRestockTarget.nama}" (+${formatNumber(qty)} pcs) · ${extraNote}`
+      : `Restock produk jadi "${menuRestockTarget.nama}" (+${formatNumber(qty)} pcs)`;
+
+    setSavingMenuRestock(true);
+    try {
+      await sesuaikanStokMenu({
+        userId,
+        menuId: menuRestockTarget.id,
+        delta: qty,
+        jenisAktivitas: 'MASUK',
+        cloudId: generateCloudId(),
+        keterangan: logNote,
+      });
+
+      if (menuRestockCatatKas) {
+        const unitCost = Math.max(0, Number(menuRestockHarga) || 0);
+        const totalExpense = Math.round(qty * unitCost);
+        if (totalExpense > 0) {
+          try {
+            await catatPengeluaranKas({
+              userId,
+              kategori: 'BAHAN',
+              keterangan: extraNote
+                ? `Kulakan ${menuRestockTarget.nama} (+${formatNumber(qty)} pcs) · ${extraNote}`
+                : `Kulakan ${menuRestockTarget.nama} (+${formatNumber(qty)} pcs)`,
+              jumlah: totalExpense,
+              oleh: 'Owner (Backoffice)',
+              waktu: Date.now(),
+              cloudId: generateCloudId(),
+            });
+          } catch (kasErr: unknown) {
+            onNotify(
+              'info',
+              `Stok produk bertambah, namun catatan kas gagal: ${getErrorMessage(kasErr, 'Error kas')}`
+            );
+          }
+        }
+      }
+
+      await onRefresh();
+      onNotify(
+        'success',
+        `Stok "${menuRestockTarget.nama}" bertambah +${formatNumber(qty)} pcs.`
+      );
+      setMenuRestockTarget(null);
+    } catch (err: unknown) {
+      onNotify('error', getErrorMessage(err, 'Gagal menambah stok produk jadi.'));
+    } finally {
+      setSavingMenuRestock(false);
+    }
+  };
+
+  const openMenuOpnameModal = (menu: MenuItem) => {
+    setMenuOpnameTarget(menu);
+    setMenuOpnameActual(String(Number(menu.stok_langsung ?? menu.stok ?? 0)));
+    setMenuOpnameReason(OPNAME_REASON_OPTIONS[0]);
+    setMenuOpnameNote('');
+  };
+
+  const handleSaveMenuOpname = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!menuOpnameTarget) return;
+    const aktual = Number(menuOpnameActual);
+    if (menuOpnameActual.trim() === '' || !Number.isFinite(aktual)) {
+      onNotify('error', 'Masukkan stok fisik aktual produk yang valid.');
+      return;
+    }
+
+    const stokSistem = Number(menuOpnameTarget.stok_langsung ?? menuOpnameTarget.stok ?? 0);
+    const delta = aktual - stokSistem;
+    const detail = menuOpnameNote.trim();
+    const keterangan = detail
+      ? `Stock Opname Produk (${menuOpnameReason}): ${detail}`
+      : `Stock Opname Produk (${menuOpnameReason})`;
+
+    setSavingMenuOpname(true);
+    try {
+      if (Math.abs(delta) > 1e-6) {
+        await sesuaikanStokMenu({
+          userId,
+          menuId: menuOpnameTarget.id,
+          delta,
+          jenisAktivitas: 'STOCK_OPNAME',
+          cloudId: generateCloudId(),
+          keterangan,
+        });
+      } else {
+        await insertLogStok({
+          userId,
+          menuId: menuOpnameTarget.id,
+          menuLocalId: menuOpnameTarget.local_id ?? null,
+          namaItem: menuOpnameTarget.nama,
+          satuan: 'pcs',
+          jenisAktivitas: 'STOCK_OPNAME',
+          jumlahPerubahan: 0,
+          stokSebelum: stokSistem,
+          stokSesudah: aktual,
+          oleh: 'Owner (Backoffice)',
+          keterangan: `${keterangan} · Stok fisik sesuai`,
+        });
+      }
+
+      await onRefresh();
+      onNotify('success', `Stock opname "${menuOpnameTarget.nama}" berhasil disimpan.`);
+      setMenuOpnameTarget(null);
+    } catch (err: unknown) {
+      onNotify('error', getErrorMessage(err, 'Gagal menyimpan stock opname produk.'));
+    } finally {
+      setSavingMenuOpname(false);
     }
   };
 
@@ -827,49 +1765,91 @@ export function InventoryPage({
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-[#0F172A] tracking-tight">
-            Inventory Stok Bahan Baku
+            Stok &amp; Bahan Baku
           </h1>
           <p className="text-sm text-[#475569] mt-1">
-            Pantau sisa bahan baku, konversi kemasan, kulakan WAC, nilai aset inventori, dan ekspor laporan stok CSV.
+            Pusat restock kulakan (WAC), stock opname fisik, aset inventori, dan riwayat mutasi stok yang tersinkron ke kasir Android.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 self-start lg:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
           <button
             type="button"
-            onClick={() => (onManualRefresh ? onManualRefresh() : onRefresh())}
-            disabled={syncing || loading}
-            className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap disabled:opacity-60"
+            onClick={() => {
+              if (onManualRefresh) {
+                void onManualRefresh();
+              } else {
+                void onRefresh();
+              }
+              if (activeSubTab === 'mutasi') {
+                void fetchFreshLogStok();
+              }
+            }}
+            disabled={syncing || loading || loadingLogs}
+            className="inline-flex items-center gap-2 px-3 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap disabled:opacity-60"
           >
-            <RefreshCw className={`w-4 h-4 text-[#00A2E8] ${syncing ? 'animate-spin' : ''}`} />
+            <RefreshCw
+              className={`w-4 h-4 text-[#00A2E8] ${syncing || loadingLogs ? 'animate-spin' : ''}`}
+            />
             Refresh
           </button>
 
           <button
             type="button"
-            onClick={handleExportStockCsv}
-            className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
+            onClick={activeSubTab === 'mutasi' ? handleExportLogStokCsv : handleExportStockCsv}
+            className="inline-flex items-center gap-2 px-3 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
           >
             <Download className="w-4 h-4 text-[#00A2E8]" />
-            Ekspor Stok CSV
+            {activeSubTab === 'mutasi' ? 'Ekspor Log CSV' : 'Ekspor Stok CSV'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openOpnameModal()}
+            className="inline-flex items-center gap-2 px-3 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
+          >
+            <ClipboardCheck className="w-4 h-4 text-indigo-600" />
+            Stock Opname
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('opname_massal')}
+            className={`inline-flex items-center gap-2 px-3 py-2.5 border text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap ${
+              activeSubTab === 'opname_massal'
+                ? 'bg-indigo-600 border-indigo-600 text-white'
+                : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-200'
+            }`}
+          >
+            <ListChecks className="w-4 h-4" />
+            Opname Massal
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openRestockModal()}
+            className="inline-flex items-center gap-2 px-3 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
+          >
+            <ArrowUpCircle className="w-4 h-4" />
+            Restock Bahan
           </button>
 
           <button
             type="button"
             onClick={() => openWasteModal()}
-            className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-2 px-3 py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
           >
             <AlertTriangle className="w-4 h-4 text-amber-600" />
-            Catat Waste
+            Waste
           </button>
 
           <button
             type="button"
             onClick={openAddModal}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4" />
-            Tambah Bahan Baku
+            Tambah Bahan
           </button>
         </div>
       </div>
@@ -878,30 +1858,53 @@ export function InventoryPage({
       {negativeStockItems.length > 0 && (
         <div
           role="alert"
-          className="bg-red-50 border border-red-300 rounded-2xl p-4 sm:p-5 text-red-900 space-y-2"
+          className="bg-red-50 border border-red-300 rounded-2xl p-4 sm:p-5 text-red-900 space-y-2.5"
         >
           <div className="flex items-center gap-2 text-sm font-bold text-red-800">
             <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-            <span>Peringatan Selisih Stok Offline</span>
+            <span>Peringatan Selisih Stok Offline ({negativeStockItems.length} item minus)</span>
           </div>
-          <ul className="space-y-1.5 text-sm text-red-800">
+          <ul className="space-y-2 text-sm text-red-800">
             {negativeStockItems.map((item) => (
-              <li key={item.key} className="leading-relaxed">
-                Peringatan Selisih Offline: Stok <span className="font-semibold">{item.nama}</span> minus (
-                <span className="font-mono font-bold">{formatNumber(item.stok)}</span>). Harap cek fisik barang atau sesuaikan stok.
+              <li
+                key={item.key}
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 leading-relaxed"
+              >
+                <span>
+                  Stok <span className="font-semibold">{item.nama}</span> minus (
+                  <span className="font-mono font-bold">
+                    {formatNumber(item.stok)} {item.satuan}
+                  </span>
+                  ). Harap cek fisik barang atau sesuaikan via Stock Opname.
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    item.type === 'bahan'
+                      ? openOpnameModal(item.bahan)
+                      : openMenuOpnameModal(item.menu)
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-white hover:bg-red-100 text-red-700 border border-red-300 rounded-lg self-start sm:self-auto shrink-0"
+                >
+                  <ClipboardCheck className="w-3.5 h-3.5" />
+                  Sesuaikan Opname
+                </button>
               </li>
             ))}
           </ul>
         </div>
       )}
 
-      {/* Summary Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      {/* Inventory KPI Summary Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
-          <span className="text-xs font-medium text-[#475569]">Total Jenis Bahan</span>
+          <span className="text-xs font-medium text-[#475569]">Total Jenis Bahan Baku</span>
           <p className="mt-2 text-2xl font-bold text-[#0F172A] font-mono tabular-nums">
             {summary.totalItems}
           </p>
+          <span className="text-[11px] text-[#64748B] block mt-1">
+            {summary.packagingCount} pakai kemasan · {summary.curahCount} curah
+          </span>
         </div>
 
         <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
@@ -909,280 +1912,1198 @@ export function InventoryPage({
           <p className="mt-2 text-2xl font-bold text-[#0077AD] font-mono tabular-nums">
             {formatRupiah(summary.totalAsset)}
           </p>
+          <span className="text-[11px] text-[#64748B] block mt-1">
+            Berdasarkan harga rata-rata WAC
+          </span>
         </div>
 
-        <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveSubTab('bahan');
+            setStockFilter((prev) => (prev === 'low' ? 'all' : 'low'));
+          }}
+          className={`text-left bg-white border rounded-2xl p-5 transition-colors ${
+            stockFilter === 'low' && activeSubTab === 'bahan'
+              ? 'border-amber-400 ring-2 ring-amber-200'
+              : 'border-[#DCE7F0] hover:border-amber-300'
+          }`}
+        >
           <span className="text-xs font-medium text-[#475569]">Peringatan Stok Menipis</span>
           <p
             className={`mt-2 text-2xl font-bold font-mono tabular-nums ${
-              summary.lowCount > 0 ? 'text-red-600' : 'text-emerald-700'
+              summary.lowOnlyCount > 0 ? 'text-amber-700' : 'text-emerald-700'
             }`}
           >
-            {summary.lowCount} bahan
+            {summary.lowOnlyCount} bahan
           </p>
-        </div>
-      </div>
+          <span className="text-[11px] text-[#64748B] block mt-1">
+            Di bawah batas minimum · Klik untuk filter
+          </span>
+        </button>
 
-      {/* Filter Bar */}
-      <div className="bg-white border border-[#DCE7F0] rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Cari nama bahan baku, satuan, atau kemasan..."
-            className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-          />
-        </div>
-
-        <div className="inline-flex items-center gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl self-start sm:self-auto">
-          <button
-            type="button"
-            onClick={() => setStockFilter('all')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-              stockFilter === 'all'
-                ? 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
-                : 'text-[#475569] hover:text-[#0F172A]'
+        <button
+          type="button"
+          onClick={() => {
+            setActiveSubTab('bahan');
+            setStockFilter((prev) => (prev === 'empty' ? 'all' : 'empty'));
+          }}
+          className={`text-left bg-white border rounded-2xl p-5 transition-colors ${
+            stockFilter === 'empty' && activeSubTab === 'bahan'
+              ? 'border-red-400 ring-2 ring-red-200'
+              : 'border-[#DCE7F0] hover:border-red-300'
+          }`}
+        >
+          <span className="text-xs font-medium text-[#475569]">Stok Habis / Minus</span>
+          <p
+            className={`mt-2 text-2xl font-bold font-mono tabular-nums ${
+              summary.emptyCount > 0 ? 'text-red-600' : 'text-emerald-700'
             }`}
           >
-            Semua Bahan ({summary.totalItems})
-          </button>
-          <button
-            type="button"
-            onClick={() => setStockFilter('low')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-              stockFilter === 'low'
-                ? 'bg-red-600 text-white'
-                : 'text-[#475569] hover:text-red-700'
-            }`}
-          >
-            Stok Menipis ({summary.lowCount})
-          </button>
-        </div>
+            {summary.emptyCount} bahan
+          </p>
+          <span className="text-[11px] text-[#64748B] block mt-1">
+            {summary.minusCount > 0
+              ? `${summary.minusCount} item minus offline · Klik untuk filter`
+              : 'Stok <= 0 · Klik untuk filter'}
+          </span>
+        </button>
       </div>
 
-      {/* Raw Material Table */}
-      <div className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
-                <th className="py-3.5 px-5 whitespace-nowrap">Nama Bahan</th>
-                <th className="py-3.5 px-4 whitespace-nowrap">Sisa Stok &amp; Satuan</th>
-                <th className="py-3.5 px-4 text-right whitespace-nowrap">Harga Modal / Satuan</th>
-                <th className="py-3.5 px-4 text-right whitespace-nowrap">Total Nilai Aset Stok</th>
-                <th className="py-3.5 px-5 text-right whitespace-nowrap">Aksi</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#EAF1F7] text-sm">
-              {loading ? (
-                Array.from({ length: 5 }).map((_, i) => (
-                  <tr key={i} className="animate-pulse">
-                    <td className="py-3.5 px-5"><div className="h-4 w-36 bg-[#E4EDF5] rounded" /></td>
-                    <td className="py-3.5 px-4"><div className="h-4 w-28 bg-[#E4EDF5] rounded" /></td>
-                    <td className="py-3.5 px-4"><div className="h-4 w-24 bg-[#E4EDF5] rounded ml-auto" /></td>
-                    <td className="py-3.5 px-4"><div className="h-4 w-28 bg-[#E4EDF5] rounded ml-auto" /></td>
-                    <td className="py-3.5 px-5"><div className="h-7 w-32 bg-[#E4EDF5] rounded ml-auto" /></td>
+      {/* Sub-Tabs Navigation */}
+      <div className="bg-white border border-[#DCE7F0] rounded-2xl p-1.5 inline-flex flex-wrap items-center gap-1">
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('bahan')}
+          className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-xl transition-colors ${
+            activeSubTab === 'bahan'
+              ? 'bg-[#00A2E8] text-white'
+              : 'text-[#475569] hover:text-[#0F172A] hover:bg-[#F4F8FB]'
+          }`}
+        >
+          <Package className="w-4 h-4" />
+          <span>Daftar Bahan Baku</span>
+          <span
+            className={`px-1.5 py-0.5 text-[11px] font-mono rounded-md ${
+              activeSubTab === 'bahan'
+                ? 'bg-white/20 text-white'
+                : 'bg-[#F4F8FB] text-[#0077AD]'
+            }`}
+          >
+            {bahanBaku.length}
+          </span>
+        </button>
+
+        {produkJadiMenus.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('produk_jadi')}
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-xl transition-colors ${
+              activeSubTab === 'produk_jadi'
+                ? 'bg-[#00A2E8] text-white'
+                : 'text-[#475569] hover:text-[#0F172A] hover:bg-[#F4F8FB]'
+            }`}
+          >
+            <Coffee className="w-4 h-4" />
+            <span>Stok Produk Jadi</span>
+            <span
+              className={`px-1.5 py-0.5 text-[11px] font-mono rounded-md ${
+                activeSubTab === 'produk_jadi'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-[#F4F8FB] text-[#0077AD]'
+              }`}
+            >
+              {produkJadiMenus.length}
+            </span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('opname_massal')}
+          className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-xl transition-colors ${
+            activeSubTab === 'opname_massal'
+              ? 'bg-indigo-600 text-white'
+              : 'text-[#475569] hover:text-[#0F172A] hover:bg-[#F4F8FB]'
+          }`}
+        >
+          <ListChecks className="w-4 h-4" />
+          <span>Stock Opname Massal</span>
+          <span
+            className={`px-1.5 py-0.5 text-[11px] font-mono rounded-md ${
+              activeSubTab === 'opname_massal'
+                ? 'bg-white/20 text-white'
+                : bulkOpnameSummary.filledCount > 0
+                  ? 'bg-indigo-100 text-indigo-700'
+                  : 'bg-[#F4F8FB] text-[#0077AD]'
+            }`}
+          >
+            {bulkOpnameSummary.filledCount > 0
+              ? `${bulkOpnameSummary.filledCount} diisi`
+              : bulkOpnameSummary.totalItems}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('mutasi')}
+          className={`inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold rounded-xl transition-colors ${
+            activeSubTab === 'mutasi'
+              ? 'bg-[#00A2E8] text-white'
+              : 'text-[#475569] hover:text-[#0F172A] hover:bg-[#F4F8FB]'
+          }`}
+        >
+          <History className="w-4 h-4" />
+          <span>Riwayat Mutasi Stok</span>
+          <span
+            className={`px-1.5 py-0.5 text-[11px] font-mono rounded-md ${
+              activeSubTab === 'mutasi'
+                ? 'bg-white/20 text-white'
+                : 'bg-[#F4F8FB] text-[#0077AD]'
+            }`}
+          >
+            {effectiveLogs.length}
+          </span>
+        </button>
+      </div>
+
+      {/* TAB 1: DAFTAR BAHAN BAKU */}
+      {activeSubTab === 'bahan' && (
+        <div className="space-y-4">
+          {/* Search & Quick Critical Filters */}
+          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Cari nama bahan baku, satuan, atau kemasan..."
+                className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl self-start lg:self-auto">
+              <button
+                type="button"
+                onClick={() => setStockFilter('all')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                  stockFilter === 'all'
+                    ? 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
+                    : 'text-[#475569] hover:text-[#0F172A]'
+                }`}
+              >
+                Semua ({summary.totalItems})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStockFilter('critical')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                  stockFilter === 'critical'
+                    ? 'bg-[#00A2E8] text-white'
+                    : 'text-[#475569] hover:text-[#0F172A]'
+                }`}
+              >
+                Semua Kritis ({summary.criticalCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStockFilter('low')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                  stockFilter === 'low'
+                    ? 'bg-amber-600 text-white'
+                    : 'text-[#475569] hover:text-amber-700'
+                }`}
+              >
+                Stok Menipis ({summary.lowOnlyCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStockFilter('empty')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                  stockFilter === 'empty'
+                    ? 'bg-red-600 text-white'
+                    : 'text-[#475569] hover:text-red-700'
+                }`}
+              >
+                Habis / Minus ({summary.emptyCount})
+              </button>
+            </div>
+          </div>
+
+          {/* Raw Material Table */}
+          <div className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
+                    <th className="py-3.5 px-5 whitespace-nowrap">Nama Bahan</th>
+                    <th className="py-3.5 px-4 whitespace-nowrap">Sisa Stok &amp; Status</th>
+                    <th className="py-3.5 px-4 text-right whitespace-nowrap">Harga Modal (WAC)</th>
+                    <th className="py-3.5 px-4 text-right whitespace-nowrap">Total Nilai Aset</th>
+                    <th className="py-3.5 px-5 text-right whitespace-nowrap">Aksi</th>
                   </tr>
-                ))
-              ) : filteredItems.length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="py-14 px-6 text-center">
-                    <Package className="w-9 h-9 text-[#00A2E8]/60 mx-auto mb-2.5" />
-                    <p className="text-sm font-semibold text-[#0F172A]">
-                      {bahanBaku.length === 0
-                        ? 'Belum ada bahan baku tercatat'
-                        : 'Tidak ada bahan baku yang cocok'}
-                    </p>
-                    <p className="text-xs text-[#64748B] mt-1">
-                      {bahanBaku.length === 0
-                        ? 'Tambahkan bahan baku seperti biji kopi, susu segar, atau sirup untuk mulai memantau inventori.'
-                        : 'Coba ubah filter atau kata kunci pencarian.'}
-                    </p>
-                  </td>
-                </tr>
-              ) : (
-                filteredItems.map((item) => {
-                  const stok = Number(item.stok ?? 0);
-                  const hargaModal = Number(item.harga_modal_satuan ?? 0);
-                  const nilaiAset = stok * hargaModal;
-                  const low = isLowStock(stok, item.satuan);
-                  const threshold = getLowStockThreshold(item.satuan);
-                  const pkg = normalizeBahanBakuFields(item);
-                  const showPkgInfo = pkg.pakai_kemasan && pkg.isi_per_kemasan > 1;
-                  const sisaKemasan = (stok / pkg.isi_per_kemasan).toFixed(1);
-
-                  return (
-                    <tr key={item.id} className="hover:bg-[#F4F8FB] transition-colors">
-                      <td className="py-3.5 px-5 font-semibold text-[#0F172A] whitespace-nowrap">
-                        <div>{item.nama}</div>
-                      </td>
-                      <td className="py-3.5 px-4 whitespace-nowrap">
-                        <div className="flex flex-wrap items-center gap-2.5">
-                          <span
-                            className={`font-mono tabular-nums font-semibold ${
-                              low ? 'text-red-700' : 'text-[#0F172A]'
-                            }`}
-                          >
-                            {formatNumber(stok)} {item.satuan}
-                          </span>
-                          {low && (
-                            <span
-                              title={`Batas aman: > ${formatNumber(threshold)} ${item.satuan}`}
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-semibold ${
-                                stok < 0
-                                  ? 'bg-red-600 border-red-600 text-white'
-                                  : 'bg-red-50 border-red-200 text-red-700'
-                              }`}
-                            >
-                              <AlertTriangle className="w-3 h-3" />
-                              {stok < 0 ? 'Stok Minus' : 'Stok Menipis'}
-                            </span>
-                          )}
-                        </div>
-                        {showPkgInfo && (
-                          <div className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#F4F8FB] border border-[#DCE7F0] text-[11px] font-medium text-[#475569]">
-                            <Boxes className="w-3 h-3 text-[#00A2E8] shrink-0" />
-                            <span>
-                              1 {pkg.nama_kemasan} = {formatNumber(pkg.isi_per_kemasan)} {item.satuan} • Sisa ≈ {sisaKemasan} {pkg.nama_kemasan}
-                            </span>
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4 text-right font-mono tabular-nums text-[#475569] whitespace-nowrap">
-                        {formatRupiahPrecise(hargaModal)} / {item.satuan}
-                      </td>
-                      <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-[#0F172A] whitespace-nowrap">
-                        {formatRupiah(nilaiAset)}
-                      </td>
-                      <td className="py-3.5 px-5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => openRestockModal(item)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-lg transition-colors whitespace-nowrap"
-                          >
-                            <ArrowUpCircle className="w-3.5 h-3.5" />
-                            Restock Cepat
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openWasteModal(item)}
-                            title={`Catat waste ${item.nama}`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors whitespace-nowrap"
-                          >
-                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                            Waste
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(item)}
-                            title="Edit bahan"
-                            aria-label={`Edit ${item.nama}`}
-                            className="p-1.5 text-[#475569] hover:text-[#0077AD] hover:bg-[#E8F7FE] rounded-lg transition-colors"
-                          >
-                            <Edit3 className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeleteTarget(item)}
-                            title="Hapus bahan"
-                            aria-label={`Hapus ${item.nama}`}
-                            className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
+                </thead>
+                <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                  {loading ? (
+                    Array.from({ length: 5 }).map((_, i) => (
+                      <tr key={i} className="animate-pulse">
+                        <td className="py-3.5 px-5">
+                          <div className="h-4 w-36 bg-[#E4EDF5] rounded" />
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="h-4 w-32 bg-[#E4EDF5] rounded" />
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="h-4 w-24 bg-[#E4EDF5] rounded ml-auto" />
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="h-4 w-28 bg-[#E4EDF5] rounded ml-auto" />
+                        </td>
+                        <td className="py-3.5 px-5">
+                          <div className="h-7 w-44 bg-[#E4EDF5] rounded ml-auto" />
+                        </td>
+                      </tr>
+                    ))
+                  ) : filteredItems.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-14 px-6 text-center">
+                        <Package className="w-9 h-9 text-[#00A2E8]/60 mx-auto mb-2.5" />
+                        <p className="text-sm font-semibold text-[#0F172A]">
+                          {bahanBaku.length === 0
+                            ? 'Belum ada bahan baku tercatat'
+                            : 'Tidak ada bahan baku yang cocok'}
+                        </p>
+                        <p className="text-xs text-[#64748B] mt-1">
+                          {bahanBaku.length === 0
+                            ? 'Tambahkan bahan baku seperti biji kopi, susu segar, atau sirup untuk mulai memantau inventori.'
+                            : 'Coba ubah filter kritis atau kata kunci pencarian.'}
+                        </p>
                       </td>
                     </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+                  ) : (
+                    filteredItems.map((item) => {
+                      const stok = Number(item.stok ?? 0);
+                      const hargaModal = Number(
+                        item.harga_modal_satuan ?? item.harga_beli_per_satuan ?? 0
+                      );
+                      const nilaiAset = stok * hargaModal;
+                      const threshold = getBahanThreshold(item);
+                      const isMinus = stok < 0;
+                      const isEmpty = stok === 0;
+                      const isLow = stok > 0 && stok <= threshold;
+                      const pkg = normalizeBahanBakuFields(item);
+                      const showPkgInfo = pkg.pakai_kemasan && pkg.isi_per_kemasan > 1;
+                      const sisaKemasan = (stok / pkg.isi_per_kemasan).toFixed(1);
 
-      {/* Stock Movement Log */}
-      {recentLogs.length > 0 && (
-        <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-[#E6EEF5] flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <History className="w-4 h-4 text-[#00A2E8]" />
+                      return (
+                        <tr key={item.id} className="hover:bg-[#F4F8FB] transition-colors">
+                          <td className="py-3.5 px-5 font-semibold text-[#0F172A] whitespace-nowrap">
+                            <div>{item.nama}</div>
+                            <span className="text-[11px] font-normal text-[#64748B]">
+                              Batas min: &gt; {formatNumber(threshold)} {item.satuan}
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`font-mono tabular-nums font-semibold ${
+                                  isMinus || isEmpty
+                                    ? 'text-red-700'
+                                    : isLow
+                                      ? 'text-amber-700'
+                                      : 'text-[#0F172A]'
+                                }`}
+                              >
+                                {formatNumber(stok)} {item.satuan}
+                              </span>
+                              {isMinus ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-semibold bg-red-600 border-red-600 text-white">
+                                  <AlertTriangle className="w-3 h-3" />
+                                  Stok Minus
+                                </span>
+                              ) : isEmpty ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-semibold bg-red-50 border-red-200 text-red-700">
+                                  <AlertTriangle className="w-3 h-3" />
+                                  Habis
+                                </span>
+                              ) : isLow ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-semibold bg-amber-50 border-amber-200 text-amber-800">
+                                  <AlertTriangle className="w-3 h-3" />
+                                  Stok Menipis
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-semibold bg-emerald-50 border-emerald-200 text-emerald-700">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  Aman
+                                </span>
+                              )}
+                            </div>
+                            {showPkgInfo && (
+                              <div className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#F4F8FB] border border-[#DCE7F0] text-[11px] font-medium text-[#475569]">
+                                <Boxes className="w-3 h-3 text-[#00A2E8] shrink-0" />
+                                <span>
+                                  1 {pkg.nama_kemasan} = {formatNumber(pkg.isi_per_kemasan)}{' '}
+                                  {item.satuan} • Sisa ≈ {sisaKemasan} {pkg.nama_kemasan}
+                                </span>
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono tabular-nums text-[#475569] whitespace-nowrap">
+                            {formatRupiahPrecise(hargaModal)} / {item.satuan}
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-[#0F172A] whitespace-nowrap">
+                            {formatRupiah(nilaiAset)}
+                          </td>
+                          <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openRestockModal(item)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap"
+                              >
+                                <ArrowUpCircle className="w-3.5 h-3.5" />
+                                Restock
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openOpnameModal(item)}
+                                title={`Stock opname ${item.nama}`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors whitespace-nowrap"
+                              >
+                                <ClipboardCheck className="w-3.5 h-3.5 text-indigo-600" />
+                                Opname
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openWasteModal(item)}
+                                title={`Catat waste ${item.nama}`}
+                                className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors whitespace-nowrap"
+                              >
+                                <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                                Waste
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(item)}
+                                title="Edit bahan"
+                                aria-label={`Edit ${item.nama}`}
+                                className="p-1.5 text-[#475569] hover:text-[#0077AD] hover:bg-[#E8F7FE] rounded-lg transition-colors"
+                              >
+                                <Edit3 className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteTarget(item)}
+                                title="Hapus bahan"
+                                aria-label={`Hapus ${item.nama}`}
+                                className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: STOCK OPNAME MASSAL */}
+      {activeSubTab === 'opname_massal' && (
+        <div className="space-y-4">
+          {/* Global Bulk Opname Configuration & Summary */}
+          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm font-semibold text-[#0F172A]">
-                  Log Pergerakan Stok
-                </h2>
-                <p className="text-xs text-[#64748B]">
-                  Catatan pemakaian resep kasir, kulakan, &amp; pengembalian void ({logStok.length} riwayat)
+                <div className="flex items-center gap-2">
+                  <ListChecks className="w-5 h-5 text-indigo-600" />
+                  <h2 className="text-base font-bold text-[#0F172A]">Stock Opname Massal</h2>
+                </div>
+                <p className="text-xs text-[#475569] mt-0.5">
+                  Hitung &amp; sesuaikan stok fisik banyak item sekaligus dalam satu kali simpan. Baris yang dikosongkan tidak akan diubah.
                 </p>
               </div>
-            </div>
-            <button
-              type="button"
-              onClick={handleExportLogStokCsv}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-lg transition-colors whitespace-nowrap"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Ekspor Log CSV
-            </button>
-          </div>
-          <div className="divide-y divide-[#EAF1F7]">
-            {recentLogs.map((log) => {
-              const delta = getLogDelta(log);
-              const ts = getLogTime(log);
-              const activity = getLogActivity(log);
-              const qtyDisplay = formatLogQuantityDisplay(log, bahanBaku);
-              return (
-                <div
-                  key={log.id}
-                  className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:bg-[#F4F8FB] transition-colors"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-[#0F172A] text-sm truncate">
-                        {log.nama_item || 'Penyesuaian Stok'}
-                      </span>
-                      <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-[#F4F8FB] border border-[#DCE7F0] text-[#0077AD] rounded">
-                        {activity}
-                      </span>
-                    </div>
-                    <span className="text-[#64748B] block truncate mt-0.5">
-                      {getLogNote(log)}
-                      {log.oleh ? ` · Oleh: ${log.oleh}` : ''}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-3 sm:gap-4 shrink-0">
-                    {log.stok_sebelum !== undefined &&
-                      log.stok_sebelum !== null &&
-                      log.stok_sesudah !== undefined &&
-                      log.stok_sesudah !== null && (
-                        <span className="font-mono text-[11px] text-[#64748B]">
-                          {formatNumber(log.stok_sebelum)} → {formatNumber(log.stok_sesudah)}
-                        </span>
-                      )}
-                    <span
-                      className={`font-mono tabular-nums font-bold text-sm ${
-                        delta >= 0 ? 'text-emerald-700' : 'text-red-600'
-                      }`}
-                    >
-                      {qtyDisplay.baseText}
-                      {qtyDisplay.packagingText && (
-                        <span className="ml-1.5 font-sans text-xs font-medium text-[#475569]">
-                          ({qtyDisplay.packagingText})
-                        </span>
-                      )}
-                    </span>
-                    {ts > 0 && (
-                      <span className="font-mono text-[#64748B]">{formatDateTime(ts)}</span>
-                    )}
-                  </div>
+
+              {produkJadiMenus.length > 0 && (
+                <div className="inline-flex items-center gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl self-start lg:self-auto">
+                  <button
+                    type="button"
+                    onClick={() => setBulkOpnameTargetType('bahan')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
+                      activeBulkTargetType === 'bahan'
+                        ? 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
+                        : 'text-[#475569] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    <Package className="w-3.5 h-3.5" />
+                    Bahan Baku ({bahanBaku.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBulkOpnameTargetType('produk_jadi')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
+                      activeBulkTargetType === 'produk_jadi'
+                        ? 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
+                        : 'text-[#475569] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    <Coffee className="w-3.5 h-3.5" />
+                    Produk Jadi ({produkJadiMenus.length})
+                  </button>
                 </div>
-              );
-            })}
+              )}
+            </div>
+
+            {/* Alasan, Catatan, Opsi */}
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-1">
+              <div className="md:col-span-4">
+                <label
+                  htmlFor="bulk-opname-reason"
+                  className="block text-xs font-semibold text-[#475569] mb-1"
+                >
+                  Alasan Opname Massal
+                </label>
+                <select
+                  id="bulk-opname-reason"
+                  value={bulkOpnameReason}
+                  onChange={(e) => setBulkOpnameReason(e.target.value)}
+                  disabled={savingBulkOpname}
+                  className="w-full px-3 py-2 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                >
+                  {OPNAME_REASON_OPTIONS.map((reason) => (
+                    <option key={reason} value={reason}>
+                      {reason}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="md:col-span-5">
+                <label
+                  htmlFor="bulk-opname-note"
+                  className="block text-xs font-semibold text-[#475569] mb-1"
+                >
+                  Catatan Global <span className="font-normal text-[#64748B]">(opsional)</span>
+                </label>
+                <input
+                  id="bulk-opname-note"
+                  type="text"
+                  value={bulkOpnameNote}
+                  onChange={(e) => setBulkOpnameNote(e.target.value)}
+                  disabled={savingBulkOpname}
+                  placeholder="Contoh: Opname tutup toko mingguan / Shift malam"
+                  className="w-full px-3 py-2 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                />
+              </div>
+
+              <div className="md:col-span-3 flex items-end">
+                <label className="w-full flex items-center gap-2 px-3 py-2 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0] cursor-pointer text-xs text-[#475569]">
+                  <input
+                    type="checkbox"
+                    checked={bulkOpnameIncludeZero}
+                    onChange={(e) => setBulkOpnameIncludeZero(e.target.checked)}
+                    disabled={savingBulkOpname}
+                    className="rounded border-[#CBD9E6] text-indigo-600 focus:ring-indigo-600"
+                  />
+                  <span>Catat juga selisih 0 (sesuai)</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Live Summary Bar */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+              <div className="p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5]">
+                <span className="text-[11px] font-medium text-[#64748B] block">Item Diisi</span>
+                <span className="text-base font-bold font-mono tabular-nums text-[#0F172A]">
+                  {bulkOpnameSummary.filledCount}{' '}
+                  <span className="text-xs font-normal text-[#64748B]">
+                    / {bulkOpnameSummary.totalItems} item
+                  </span>
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5]">
+                <span className="text-[11px] font-medium text-[#64748B] block">Ada Selisih</span>
+                <div className="flex items-baseline gap-2">
+                  <span className="text-base font-bold font-mono tabular-nums text-indigo-700">
+                    {bulkOpnameSummary.diffCount} item
+                  </span>
+                  {bulkOpnameSummary.diffCount > 0 && (
+                    <span className="text-[11px] font-mono text-[#64748B]">
+                      (+{bulkOpnameSummary.surplusCount} / -{bulkOpnameSummary.deficitCount})
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5]">
+                <span className="text-[11px] font-medium text-[#64748B] block">
+                  Dampak Nilai Selisih
+                </span>
+                <span
+                  className={`text-base font-bold font-mono tabular-nums ${
+                    bulkOpnameSummary.netValueImpact > 0
+                      ? 'text-emerald-700'
+                      : bulkOpnameSummary.netValueImpact < 0
+                        ? 'text-red-600'
+                        : 'text-[#0F172A]'
+                  }`}
+                >
+                  {bulkOpnameSummary.netValueImpact > 0 ? '+' : ''}
+                  {formatRupiah(bulkOpnameSummary.netValueImpact)}
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-[11px] font-medium text-indigo-700 block">
+                    Siap Disimpan
+                  </span>
+                  <span className="text-base font-bold font-mono tabular-nums text-indigo-900">
+                    {bulkOpnameSummary.actionableItems.length} item
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveBulkOpname()}
+                  disabled={savingBulkOpname || bulkOpnameSummary.actionableItems.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors disabled:opacity-50 whitespace-nowrap"
+                >
+                  {savingBulkOpname && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Simpan
+                </button>
+              </div>
+            </div>
           </div>
-        </section>
+
+          {/* Search, Filter & Quick Fill Toolbar */}
+          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1">
+              <div className="relative flex-1 max-w-sm">
+                <Search className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={bulkOpnameSearch}
+                  onChange={(e) => setBulkOpnameSearch(e.target.value)}
+                  placeholder="Cari nama item atau satuan..."
+                  className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl self-start">
+                {(
+                  [
+                    { id: 'all', label: `Semua (${bulkOpnameSummary.totalItems})` },
+                    { id: 'filled', label: `Sudah Diisi (${bulkOpnameSummary.filledCount})` },
+                    { id: 'diff', label: `Ada Selisih (${bulkOpnameSummary.diffCount})` },
+                    { id: 'critical', label: `Stok Kritis (${bulkOpnameSummary.criticalCount})` },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setBulkOpnameFilter(opt.id)}
+                    className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                      bulkOpnameFilter === opt.id
+                        ? 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
+                        : 'text-[#475569] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleBulkFillAllSystem}
+                disabled={savingBulkOpname || filteredBulkOpnameRows.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0077AD] bg-[#E8F7FE] hover:bg-[#D8F0FC] border border-[#CBEAF9] rounded-xl transition-colors disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Isi Semua = Stok Sistem
+              </button>
+              <button
+                type="button"
+                onClick={handleBulkClearInputs}
+                disabled={savingBulkOpname || bulkOpnameSummary.filledCount === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#475569] bg-[#F4F8FB] hover:bg-[#E6EEF5] border border-[#CBD9E6] rounded-xl transition-colors disabled:opacity-50"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Kosongkan Input
+              </button>
+            </div>
+          </div>
+
+          {/* Bulk Opname Table */}
+          <div className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
+                    <th className="py-3.5 px-5 whitespace-nowrap">
+                      {activeBulkTargetType === 'produk_jadi' ? 'Nama Produk Jadi' : 'Nama Bahan'}
+                    </th>
+                    <th className="py-3.5 px-4 whitespace-nowrap">Stok Sistem</th>
+                    <th className="py-3.5 px-4 whitespace-nowrap">Stok Fisik Aktual</th>
+                    <th className="py-3.5 px-4 text-right whitespace-nowrap">Selisih</th>
+                    <th className="py-3.5 px-5 text-right whitespace-nowrap">Dampak Nilai</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                  {filteredBulkOpnameRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-14 px-6 text-center">
+                        <ListChecks className="w-9 h-9 text-indigo-400 mx-auto mb-2.5" />
+                        <p className="text-sm font-semibold text-[#0F172A]">
+                          {bulkOpnameSummary.totalItems === 0
+                            ? 'Belum ada item inventori untuk di-opname'
+                            : 'Tidak ada item yang cocok dengan filter'}
+                        </p>
+                        <p className="text-xs text-[#64748B] mt-1">
+                          Ubah filter atau kata kunci pencarian untuk melihat daftar item.
+                        </p>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredBulkOpnameRows.map((row) => {
+                      const isMinus = row.stokSistem < 0;
+                      const isEmpty = row.stokSistem === 0;
+                      const isLow = row.stokSistem > 0 && row.isCritical;
+                      const showPkgInfo = Boolean(
+                        row.pkg && row.pkg.pakai_kemasan && row.pkg.isi_per_kemasan > 1
+                      );
+
+                      return (
+                        <tr
+                          key={row.key}
+                          className={`transition-colors ${
+                            row.hasDiff
+                              ? row.selisih > 0
+                                ? 'bg-emerald-50/40 hover:bg-emerald-50/70'
+                                : 'bg-red-50/40 hover:bg-red-50/70'
+                              : row.isFilled
+                                ? 'bg-indigo-50/30 hover:bg-indigo-50/50'
+                                : 'hover:bg-[#F4F8FB]'
+                          }`}
+                        >
+                          <td className="py-3.5 px-5 whitespace-nowrap">
+                            <div className="font-semibold text-[#0F172A]">{row.nama}</div>
+                            <span className="text-[11px] text-[#64748B] block">{row.kategori}</span>
+                          </td>
+
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`font-mono tabular-nums font-semibold ${
+                                  isMinus || isEmpty
+                                    ? 'text-red-700'
+                                    : isLow
+                                      ? 'text-amber-700'
+                                      : 'text-[#0F172A]'
+                                }`}
+                              >
+                                {formatNumber(row.stokSistem)} {row.satuan}
+                              </span>
+                              {isMinus ? (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-red-600 text-white">
+                                  Minus
+                                </span>
+                              ) : isEmpty ? (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-red-50 border border-red-200 text-red-700">
+                                  Habis
+                                </span>
+                              ) : isLow ? (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 border border-amber-200 text-amber-800">
+                                  Menipis
+                                </span>
+                              ) : null}
+                            </div>
+                            {showPkgInfo && row.pkg && (
+                              <span className="text-[11px] text-[#64748B] block mt-0.5">
+                                ≈ {(row.stokSistem / row.pkg.isi_per_kemasan).toFixed(1)}{' '}
+                                {row.pkg.nama_kemasan}
+                              </span>
+                            )}
+                          </td>
+
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <div className="relative w-36">
+                                <input
+                                  type="number"
+                                  step="any"
+                                  value={row.rawInput}
+                                  disabled={savingBulkOpname}
+                                  onChange={(e) =>
+                                    handleBulkOpnameInputChange(row.key, e.target.value)
+                                  }
+                                  placeholder={formatNumber(row.stokSistem)}
+                                  aria-label={`Stok fisik aktual ${row.nama}`}
+                                  className="w-full px-3 py-1.5 pr-12 text-sm font-mono tabular-nums bg-white border border-[#CBD9E6] rounded-lg text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
+                                />
+                                <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[#64748B] pointer-events-none">
+                                  {row.satuan}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleBulkOpnameInputChange(row.key, String(row.stokSistem))
+                                }
+                                disabled={savingBulkOpname}
+                                title={`Samakan dengan stok sistem (${formatNumber(row.stokSistem)} ${row.satuan})`}
+                                className="px-2 py-1.5 text-[11px] font-semibold text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-lg transition-colors"
+                              >
+                                = Sistem
+                              </button>
+                              {row.isFilled && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleBulkOpnameInputChange(row.key, '')}
+                                  disabled={savingBulkOpname}
+                                  title="Kosongkan input baris ini"
+                                  aria-label={`Kosongkan ${row.nama}`}
+                                  className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                            {showPkgInfo && row.pkg && row.isFilled && (
+                              <span className="text-[11px] text-[#475569] block mt-1">
+                                ≈ {(row.stokAktual / row.pkg.isi_per_kemasan).toFixed(2)}{' '}
+                                {row.pkg.nama_kemasan}
+                              </span>
+                            )}
+                          </td>
+
+                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                            {!row.isFilled ? (
+                              <span className="text-xs text-[#94A3B8]">Belum diisi</span>
+                            ) : row.hasDiff ? (
+                              <span
+                                className={`inline-flex items-center px-2.5 py-0.5 rounded-md border text-xs font-mono tabular-nums font-bold ${
+                                  row.selisih > 0
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                    : 'bg-red-50 border-red-200 text-red-700'
+                                }`}
+                              >
+                                {row.selisih > 0 ? '+' : ''}
+                                {formatNumber(row.selisih)} {row.satuan}
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-md border text-xs font-semibold bg-[#F4F8FB] border-[#DCE7F0] text-[#475569]">
+                                0 (Sesuai)
+                              </span>
+                            )}
+                          </td>
+
+                          <td className="py-3.5 px-5 text-right font-mono tabular-nums whitespace-nowrap">
+                            {row.hasDiff && Math.abs(row.dampakNilai) >= 1 ? (
+                              <span
+                                className={`text-xs font-semibold ${
+                                  row.dampakNilai > 0 ? 'text-emerald-700' : 'text-red-600'
+                                }`}
+                              >
+                                {row.dampakNilai > 0 ? '+' : ''}
+                                {formatRupiah(row.dampakNilai)}
+                              </span>
+                            ) : (
+                              <span className="text-xs text-[#94A3B8]">-</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Footer Action Bar */}
+            <div className="px-5 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-[#475569]">
+                {savingBulkOpname && bulkOpnameProgress ? (
+                  <span className="inline-flex items-center gap-2 font-semibold text-indigo-700">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Menyimpan item {bulkOpnameProgress.current} dari {bulkOpnameProgress.total}...
+                  </span>
+                ) : (
+                  <span>
+                    Hanya item yang sudah diisi angka akan diproses. Baris kosong tetap dipertahankan sesuai stok sistem.
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleSaveBulkOpname()}
+                disabled={savingBulkOpname || bulkOpnameSummary.actionableItems.length === 0}
+                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors disabled:opacity-50 shrink-0"
+              >
+                {savingBulkOpname ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <ClipboardCheck className="w-4 h-4" />
+                )}
+                Simpan Stock Opname Massal ({bulkOpnameSummary.actionableItems.length} item)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: RIWAYAT MUTASI STOK */}
+      {activeSubTab === 'mutasi' && (
+        <div className="space-y-4">
+          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={logSearchQuery}
+                onChange={(e) => setLogSearchQuery(e.target.value)}
+                placeholder="Cari nama bahan, keterangan, atau referensi order..."
+                className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl self-start xl:self-auto">
+              {(
+                [
+                  { id: 'ALL', label: `Semua (${logCounts.ALL})` },
+                  { id: 'MASUK', label: `Restock / Masuk (${logCounts.MASUK})` },
+                  { id: 'KELUAR', label: `Terjual / Keluar (${logCounts.KELUAR})` },
+                  { id: 'OPNAME', label: `Stock Opname (${logCounts.OPNAME})` },
+                  { id: 'KOREKSI', label: `Koreksi (${logCounts.KOREKSI})` },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setLogActivityFilter(opt.id)}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    logActivityFilter === opt.id
+                      ? 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
+                      : 'text-[#475569] hover:text-[#0F172A]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[#E6EEF5] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <History className="w-4 h-4 text-[#00A2E8]" />
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A]">
+                    Riwayat Mutasi Stok (<code className="font-mono text-xs">log_stok</code>)
+                  </h2>
+                  <p className="text-xs text-[#64748B]">
+                    Menampilkan {filteredLogs.length} dari {effectiveLogs.length} aktivitas stok toko
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void fetchFreshLogStok()}
+                  disabled={loadingLogs}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-lg transition-colors disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingLogs ? 'animate-spin' : ''}`} />
+                  Muat Ulang Log
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportLogStokCsv}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-lg transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Ekspor Log CSV
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
+                    <th className="py-3.5 px-5 whitespace-nowrap">Waktu</th>
+                    <th className="py-3.5 px-4 whitespace-nowrap">Nama Bahan Baku</th>
+                    <th className="py-3.5 px-4 whitespace-nowrap">Jenis Aktivitas</th>
+                    <th className="py-3.5 px-4 text-right whitespace-nowrap">Perubahan Jumlah</th>
+                    <th className="py-3.5 px-4 text-right whitespace-nowrap">Stok Akhir</th>
+                    <th className="py-3.5 px-5 whitespace-nowrap">Keterangan / Referensi Order</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                  {loadingLogs && effectiveLogs.length === 0 ? (
+                    Array.from({ length: 5 }).map((_, i) => (
+                      <tr key={i} className="animate-pulse">
+                        <td className="py-3.5 px-5">
+                          <div className="h-4 w-28 bg-[#E4EDF5] rounded" />
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="h-4 w-32 bg-[#E4EDF5] rounded" />
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="h-5 w-24 bg-[#E4EDF5] rounded" />
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="h-4 w-20 bg-[#E4EDF5] rounded ml-auto" />
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="h-4 w-20 bg-[#E4EDF5] rounded ml-auto" />
+                        </td>
+                        <td className="py-3.5 px-5">
+                          <div className="h-4 w-48 bg-[#E4EDF5] rounded" />
+                        </td>
+                      </tr>
+                    ))
+                  ) : filteredLogs.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-14 px-6 text-center">
+                        <History className="w-9 h-9 text-[#00A2E8]/60 mx-auto mb-2.5" />
+                        <p className="text-sm font-semibold text-[#0F172A]">
+                          {effectiveLogs.length === 0
+                            ? 'Belum ada riwayat mutasi stok'
+                            : 'Tidak ada mutasi stok yang cocok'}
+                        </p>
+                        <p className="text-xs text-[#64748B] mt-1">
+                          {effectiveLogs.length === 0
+                            ? 'Aktivitas restock, penjualan kasir, stock opname, maupun waste akan otomatis tercatat di sini.'
+                            : 'Coba ubah filter jenis aktivitas atau kata kunci pencarian.'}
+                        </p>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredLogs.map((log) => {
+                      const delta = getLogDelta(log);
+                      const ts = getLogTime(log);
+                      const classified = classifyLogActivity(log);
+                      const matchedBahan = findBahanForLog(log, bahanBaku);
+                      const qtyDisplay = formatLogQuantityDisplay(log, bahanBaku);
+                      const stokAkhir =
+                        log.stok_sesudah !== undefined && log.stok_sesudah !== null
+                          ? Number(log.stok_sesudah)
+                          : null;
+                      const stokSebelum =
+                        log.stok_sebelum !== undefined && log.stok_sebelum !== null
+                          ? Number(log.stok_sebelum)
+                          : null;
+                      const refBadge = (log.no_order || log.referensi || '').trim();
+
+                      return (
+                        <tr key={log.id} className="hover:bg-[#F4F8FB] transition-colors">
+                          <td className="py-3.5 px-5 text-xs font-mono text-[#475569] whitespace-nowrap">
+                            {ts > 0 ? formatDateTime(ts) : '-'}
+                          </td>
+                          <td className="py-3.5 px-4 font-semibold text-[#0F172A] whitespace-nowrap">
+                            <div>{log.nama_item || matchedBahan?.nama || 'Penyesuaian Stok'}</div>
+                            {qtyDisplay.packagingText && (
+                              <span className="text-[11px] font-normal text-[#64748B] block">
+                                {qtyDisplay.packagingText}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <span
+                              title={`Kode raw: ${classified.raw}`}
+                              className={`inline-flex items-center px-2.5 py-0.5 rounded-md border text-xs font-semibold ${classified.badgeClass}`}
+                            >
+                              {classified.label}
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold whitespace-nowrap">
+                            <span
+                              className={
+                                delta > 0
+                                  ? 'text-emerald-700'
+                                  : delta < 0
+                                    ? 'text-red-600'
+                                    : 'text-[#475569]'
+                              }
+                            >
+                              {qtyDisplay.baseText}
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                            {stokAkhir !== null ? (
+                              <div>
+                                <span className="font-mono tabular-nums font-semibold text-[#0F172A]">
+                                  {formatNumber(stokAkhir)}
+                                  {qtyDisplay.satuan ? ` ${qtyDisplay.satuan}` : ''}
+                                </span>
+                                {stokSebelum !== null && (
+                                  <span className="block text-[11px] font-mono text-[#64748B]">
+                                    dari {formatNumber(stokSebelum)}
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-[#64748B]">-</span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-5 text-xs text-[#475569] max-w-md">
+                            <p className="text-[#0F172A] leading-relaxed">{getLogNote(log)}</p>
+                            {(refBadge || log.oleh) && (
+                              <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-[#64748B]">
+                                {refBadge && (
+                                  <span className="font-mono font-semibold text-[#0077AD]">
+                                    Ref: {refBadge}
+                                  </span>
+                                )}
+                                {log.oleh && <span>Oleh: {log.oleh}</span>}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* TAB 3: STOK PRODUK JADI */}
+      {activeSubTab === 'produk_jadi' && (
+        <div className="space-y-4">
+          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Cari produk jadi atau kategori..."
+                className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+              />
+            </div>
+            <span className="text-xs text-[#64748B]">
+              Restock dan stock opname produk jadi dilakukan terpusat di sini.
+            </span>
+          </div>
+
+          <div className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
+                    <th className="py-3.5 px-5 whitespace-nowrap">Nama Produk Jadi</th>
+                    <th className="py-3.5 px-4 whitespace-nowrap">Kategori</th>
+                    <th className="py-3.5 px-4 whitespace-nowrap">Sisa Stok (Pcs)</th>
+                    <th className="py-3.5 px-4 text-right whitespace-nowrap">HPP / Pcs</th>
+                    <th className="py-3.5 px-4 text-right whitespace-nowrap">Nilai Aset</th>
+                    <th className="py-3.5 px-5 text-right whitespace-nowrap">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                  {filteredProdukJadi.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-12 px-6 text-center text-xs text-[#64748B]">
+                        Tidak ada produk jadi yang sesuai dengan pencarian/filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredProdukJadi.map((m) => {
+                      const stok = Number(m.stok_langsung ?? m.stok ?? 0);
+                      const hpp = Number(m.hpp ?? 0);
+                      const isMinus = stok < 0;
+                      const isEmpty = stok === 0;
+                      const isLow = stok > 0 && stok <= 5;
+                      return (
+                        <tr key={m.id} className="hover:bg-[#F4F8FB] transition-colors">
+                          <td className="py-3.5 px-5 font-semibold text-[#0F172A] whitespace-nowrap">
+                            {m.nama}
+                          </td>
+                          <td className="py-3.5 px-4 text-[#475569] whitespace-nowrap">
+                            {m.kategori || '-'}
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`font-mono tabular-nums font-semibold ${
+                                  isMinus || isEmpty
+                                    ? 'text-red-700'
+                                    : isLow
+                                      ? 'text-amber-700'
+                                      : 'text-[#0F172A]'
+                                }`}
+                              >
+                                {formatNumber(stok)} pcs
+                              </span>
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-xs font-semibold ${
+                                  isMinus
+                                    ? 'bg-red-600 border-red-600 text-white'
+                                    : isEmpty
+                                      ? 'bg-red-50 border-red-200 text-red-700'
+                                      : isLow
+                                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                        : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                }`}
+                              >
+                                {isMinus
+                                  ? 'Minus'
+                                  : isEmpty
+                                    ? 'Habis'
+                                    : isLow
+                                      ? 'Menipis'
+                                      : 'Aman'}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono tabular-nums text-[#475569] whitespace-nowrap">
+                            {formatRupiah(hpp)}
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-[#0F172A] whitespace-nowrap">
+                            {formatRupiah(stok * hpp)}
+                          </td>
+                          <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openMenuRestockModal(m)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors"
+                              >
+                                <ArrowUpCircle className="w-3.5 h-3.5" />
+                                Restock
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openMenuOpnameModal(m)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors"
+                              >
+                                <ClipboardCheck className="w-3.5 h-3.5 text-indigo-600" />
+                                Opname
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Add / Edit Bahan Modal */}
@@ -1213,7 +3134,10 @@ export function InventoryPage({
               <div className="p-6 space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div className="sm:col-span-2">
-                    <label htmlFor="bahan-nama" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    <label
+                      htmlFor="bahan-nama"
+                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                    >
                       Nama Bahan Baku
                     </label>
                     <input
@@ -1227,7 +3151,10 @@ export function InventoryPage({
                     />
                   </div>
                   <div>
-                    <label htmlFor="bahan-satuan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    <label
+                      htmlFor="bahan-satuan"
+                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                    >
                       Satuan Dasar
                     </label>
                     <input
@@ -1282,8 +3209,12 @@ export function InventoryPage({
                   <div className="space-y-4">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <div>
-                        <label htmlFor="bahan-nama-kemasan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                          Nama Kemasan <span className="text-xs font-normal text-[#64748B]">(opsional)</span>
+                        <label
+                          htmlFor="bahan-nama-kemasan"
+                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                        >
+                          Nama Kemasan{' '}
+                          <span className="text-xs font-normal text-[#64748B]">(opsional)</span>
                         </label>
                         <input
                           id="bahan-nama-kemasan"
@@ -1301,7 +3232,10 @@ export function InventoryPage({
                         </datalist>
                       </div>
                       <div>
-                        <label htmlFor="bahan-isi-kemasan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                        <label
+                          htmlFor="bahan-isi-kemasan"
+                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                        >
                           Isi per {form.nama_kemasan.trim() || 'Kemasan'} ({formPreview.satuanLabel})
                         </label>
                         <input
@@ -1311,7 +3245,9 @@ export function InventoryPage({
                           step="any"
                           required
                           value={form.isi_per_kemasan}
-                          onChange={(e) => setForm((f) => ({ ...f, isi_per_kemasan: e.target.value }))}
+                          onChange={(e) =>
+                            setForm((f) => ({ ...f, isi_per_kemasan: e.target.value }))
+                          }
                           placeholder="1000"
                           className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                         />
@@ -1320,7 +3256,10 @@ export function InventoryPage({
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <div>
-                        <label htmlFor="bahan-qty-beli" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                        <label
+                          htmlFor="bahan-qty-beli"
+                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                        >
                           Qty Beli ({form.nama_kemasan.trim() || 'Kemasan'})
                         </label>
                         <input
@@ -1335,7 +3274,10 @@ export function InventoryPage({
                         />
                       </div>
                       <div>
-                        <label htmlFor="bahan-total-harga" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                        <label
+                          htmlFor="bahan-total-harga"
+                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                        >
                           Total Harga Beli (Rp)
                         </label>
                         <input
@@ -1345,7 +3287,9 @@ export function InventoryPage({
                           step="1"
                           required
                           value={form.total_harga_beli}
-                          onChange={(e) => setForm((f) => ({ ...f, total_harga_beli: e.target.value }))}
+                          onChange={(e) =>
+                            setForm((f) => ({ ...f, total_harga_beli: e.target.value }))
+                          }
                           placeholder="30000"
                           className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                         />
@@ -1356,8 +3300,13 @@ export function InventoryPage({
                   <div className="space-y-4">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <div>
-                        <label htmlFor="bahan-stok" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                          {form.id ? `Stok Saat Ini (${formPreview.satuanLabel})` : `Stok Awal (${formPreview.satuanLabel})`}
+                        <label
+                          htmlFor="bahan-stok"
+                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                        >
+                          {form.id
+                            ? `Stok Saat Ini (${formPreview.satuanLabel})`
+                            : `Stok Awal (${formPreview.satuanLabel})`}
                         </label>
                         <input
                           id="bahan-stok"
@@ -1391,7 +3340,9 @@ export function InventoryPage({
                             }
                             className="text-[11px] font-semibold text-[#0077AD] hover:underline"
                           >
-                            {form.curah_cost_mode === 'total' ? 'Isi Modal/Satuan' : 'Isi Total Beli'}
+                            {form.curah_cost_mode === 'total'
+                              ? 'Isi Modal/Satuan'
+                              : 'Isi Total Beli'}
                           </button>
                         </div>
 
@@ -1469,8 +3420,8 @@ export function InventoryPage({
         </div>
       )}
 
-      {/* Restock Cepat / Kulakan Modal */}
-      {restockTarget && restockPreview && (
+      {/* Restock / Kulakan Bahan Baku Modal (Global + Per Baris + WAC) */}
+      {restockOpen && restockTarget && restockPreview && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
           role="dialog"
@@ -1481,13 +3432,15 @@ export function InventoryPage({
             <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-[#E6EEF5] shrink-0">
               <div>
                 <h2 id="restock-modal-title" className="text-lg font-bold text-[#0F172A]">
-                  Restock / Kulakan
+                  Restock / Belanja Bahan Baku
                 </h2>
-                <p className="text-xs text-[#475569] mt-0.5">{restockTarget.nama}</p>
+                <p className="text-xs text-[#475569] mt-0.5">
+                  Otomatis hitung harga modal rata-rata tertimbang (WAC)
+                </p>
               </div>
               <button
                 type="button"
-                onClick={() => setRestockTarget(null)}
+                onClick={() => setRestockOpen(false)}
                 disabled={savingRestock}
                 aria-label="Tutup form restock"
                 className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB] transition-colors"
@@ -1498,6 +3451,30 @@ export function InventoryPage({
 
             <form onSubmit={handleSaveRestock} className="flex-1 overflow-y-auto">
               <div className="p-6 space-y-4">
+                <div>
+                  <label
+                    htmlFor="restock-bahan-select"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Pilih Bahan Baku
+                  </label>
+                  <select
+                    id="restock-bahan-select"
+                    value={restockBahanId}
+                    onChange={(e) => {
+                      const next = bahanBaku.find((b) => b.id === e.target.value);
+                      if (next) applyRestockSelection(next);
+                    }}
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  >
+                    {bahanBaku.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.nama} (Stok: {formatNumber(b.stok)} {b.satuan})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
                 <div className="grid grid-cols-2 gap-3 p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] text-xs">
                   <div>
                     <span className="text-[#64748B] block">Stok Lama</span>
@@ -1519,7 +3496,7 @@ export function InventoryPage({
                   </div>
                 </div>
 
-                {/* Toggle kemasan vs eceran/curah if item has packaging enabled */}
+                {/* Toggle kemasan vs eceran/curah */}
                 {restockPreview.isItemPakaiKemasan && (
                   <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0]">
                     <div className="min-w-0">
@@ -1528,8 +3505,10 @@ export function InventoryPage({
                       </span>
                       <span className="text-[11px] text-[#64748B] block">
                         {restockPakaiKemasan
-                          ? `1 ${restockPreview.namaKemasan} = ${formatNumber(restockPreview.isiPerKemasan)} ${restockTarget.satuan}`
-                          : `Mode eceran/curah: input langsung dalam ${restockTarget.satuan}`}
+                          ? `1 ${restockPreview.namaKemasan} = ${formatNumber(
+                              restockPreview.isiPerKemasan
+                            )} ${restockTarget.satuan}`
+                          : `Mode satuan dasar: input langsung dalam ${restockTarget.satuan}`}
                       </span>
                     </div>
                     <button
@@ -1553,8 +3532,11 @@ export function InventoryPage({
 
                 {restockPakaiKemasan ? (
                   <div>
-                    <label htmlFor="restock-qty-kemasan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                      Qty Beli Kemasan ({restockPreview.namaKemasan})
+                    <label
+                      htmlFor="restock-qty-kemasan"
+                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                    >
+                      Jumlah Stok Masuk ({restockPreview.namaKemasan})
                     </label>
                     <input
                       id="restock-qty-kemasan"
@@ -1568,18 +3550,21 @@ export function InventoryPage({
                       className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                     />
                     <p className="text-[11px] text-[#64748B] mt-1">
-                      Stok masuk:{' '}
+                      Total stok masuk:{' '}
                       <span className="font-mono font-semibold text-[#0F172A]">
                         +{formatNumber(restockPreview.totalStokMasuk)} {restockTarget.satuan}
                       </span>{' '}
-                      ({formatNumber(restockPreview.qtyKemasan)} × {formatNumber(restockPreview.isiPerKemasan)}{' '}
-                      {restockTarget.satuan})
+                      ({formatNumber(restockPreview.qtyKemasan)} ×{' '}
+                      {formatNumber(restockPreview.isiPerKemasan)} {restockTarget.satuan})
                     </p>
                   </div>
                 ) : (
                   <div>
-                    <label htmlFor="restock-qty" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                      Tambah Stok ({restockTarget.satuan})
+                    <label
+                      htmlFor="restock-qty"
+                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                    >
+                      Jumlah Stok Masuk ({restockTarget.satuan})
                     </label>
                     <input
                       id="restock-qty"
@@ -1596,28 +3581,84 @@ export function InventoryPage({
                 )}
 
                 <div>
-                  <label htmlFor="restock-cost" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                    Total Harga Beli Baru (Rp)
-                  </label>
-                  <input
-                    id="restock-cost"
-                    type="number"
-                    min="0"
-                    step="1"
-                    required
-                    value={restockTotalHargaBeli}
-                    onChange={(e) => setRestockTotalHargaBeli(e.target.value)}
-                    placeholder="Contoh: 60000"
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  />
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label
+                      htmlFor="restock-cost"
+                      className="block text-sm font-medium text-[#0F172A]"
+                    >
+                      {restockCostMode === 'total'
+                        ? 'Total Biaya Pembelian (Rp)'
+                        : `Harga Beli per ${restockTarget.satuan} (Rp)`}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setRestockCostMode((prev) => (prev === 'total' ? 'unit' : 'total'))
+                      }
+                      className="text-[11px] font-semibold text-[#0077AD] hover:underline"
+                    >
+                      {restockCostMode === 'total'
+                        ? `Input Harga / ${restockTarget.satuan}`
+                        : 'Input Total Biaya'}
+                    </button>
+                  </div>
+
+                  {restockCostMode === 'total' ? (
+                    <input
+                      id="restock-cost"
+                      type="number"
+                      min="0"
+                      step="1"
+                      required
+                      value={restockTotalHargaBeli}
+                      onChange={(e) => setRestockTotalHargaBeli(e.target.value)}
+                      placeholder="Contoh: 60000"
+                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                    />
+                  ) : (
+                    <input
+                      id="restock-cost"
+                      type="number"
+                      min="0"
+                      step="any"
+                      required
+                      value={restockHargaSatuan}
+                      onChange={(e) => setRestockHargaSatuan(e.target.value)}
+                      placeholder="Contoh: 60"
+                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                    />
+                  )}
+
                   {restockPreview.totalStokMasuk > 0 && (
                     <p className="text-[11px] text-[#64748B] mt-1">
-                      Harga beli batch ini:{' '}
+                      {restockCostMode === 'total' ? 'Harga beli batch ini:' : 'Total biaya batch:'}{' '}
                       <span className="font-mono font-semibold text-[#0F172A]">
-                        {formatRupiahPrecise(restockPreview.modalMasukSatuan)} / {restockTarget.satuan}
+                        {restockCostMode === 'total'
+                          ? `${formatRupiahPrecise(restockPreview.modalMasukSatuan)} / ${
+                              restockTarget.satuan
+                            }`
+                          : formatRupiah(restockPreview.totalHargaBeliBaru)}
                       </span>
                     </p>
                   )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="restock-catatan"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Catatan / Supplier{' '}
+                    <span className="text-xs font-normal text-[#64748B]">(opsional)</span>
+                  </label>
+                  <input
+                    id="restock-catatan"
+                    type="text"
+                    value={restockCatatan}
+                    onChange={(e) => setRestockCatatan(e.target.value)}
+                    placeholder="Contoh: Supplier Kopi Nusantara / Nota #012"
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  />
                 </div>
 
                 <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] cursor-pointer">
@@ -1628,8 +3669,9 @@ export function InventoryPage({
                     className="mt-0.5 rounded border-[#CBD9E6] text-[#00A2E8] focus:ring-[#00A2E8]"
                   />
                   <span className="text-xs text-[#475569] leading-relaxed">
-                    Catat sebagai <span className="font-semibold text-[#0F172A]">Pengeluaran Kas Kulakan</span>{' '}
-                    ({formatRupiah(restockPreview.totalHargaBeliBaru)}) dengan <code className="font-mono">cloud_id</code> &amp; <code className="font-mono">local_id</code>.
+                    Catat sebagai{' '}
+                    <span className="font-semibold text-[#0F172A]">Pengeluaran Kas Kulakan</span> (
+                    {formatRupiah(restockPreview.totalHargaBeliBaru)}).
                   </span>
                 </label>
 
@@ -1638,8 +3680,8 @@ export function InventoryPage({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[#475569]">Stok Lama → Stok Baru</span>
                     <span className="font-mono tabular-nums font-bold text-[#0F172A] text-right">
-                      {formatNumber(restockPreview.stokLama)} → {formatNumber(restockPreview.stokBaru)}{' '}
-                      {restockTarget.satuan}
+                      {formatNumber(restockPreview.stokLama)} →{' '}
+                      {formatNumber(restockPreview.stokBaru)} {restockTarget.satuan}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
@@ -1649,13 +3691,18 @@ export function InventoryPage({
                       {formatRupiahPrecise(restockPreview.wacBaru)} / {restockTarget.satuan}
                     </span>
                   </div>
+                  {restockPreview.stokLama <= 0 && restockPreview.totalStokMasuk > 0 && (
+                    <span className="block text-[11px] text-[#0077AD]">
+                      * Karena stok lama &le; 0, harga modal baru langsung mengikuti harga beli terbaru.
+                    </span>
+                  )}
                 </div>
               </div>
 
               <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setRestockTarget(null)}
+                  onClick={() => setRestockOpen(false)}
                   disabled={savingRestock}
                   className="px-4 py-2 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD9E6] rounded-xl hover:bg-[#F4F8FB] transition-colors"
                 >
@@ -1664,10 +3711,491 @@ export function InventoryPage({
                 <button
                   type="submit"
                   disabled={savingRestock}
-                  className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors disabled:opacity-60"
+                  className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors disabled:opacity-60"
                 >
                   {savingRestock && <Loader2 className="w-4 h-4 animate-spin" />}
                   Simpan Restock
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Stock Opname Bahan Baku Modal */}
+      {opnameOpen && opnameTarget && opnamePreview && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="opname-modal-title"
+        >
+          <div className="w-full max-w-md bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden max-h-[92vh] flex flex-col">
+            <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-[#E6EEF5] shrink-0">
+              <div>
+                <h2 id="opname-modal-title" className="text-lg font-bold text-[#0F172A]">
+                  Stock Opname Bahan Baku
+                </h2>
+                <p className="text-xs text-[#475569] mt-0.5">
+                  Cocokkan stok tercatat di sistem dengan hasil hitung fisik aktual
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpnameOpen(false);
+                    setBulkOpnameTargetType('bahan');
+                    setActiveSubTab('opname_massal');
+                  }}
+                  disabled={savingOpname}
+                  className="mt-1.5 inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-800 hover:underline"
+                >
+                  <ListChecks className="w-3.5 h-3.5" />
+                  Butuh hitung banyak item sekaligus? Buka Stock Opname Massal
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpnameOpen(false)}
+                disabled={savingOpname}
+                aria-label="Tutup form stock opname"
+                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB] transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveOpname} className="flex-1 overflow-y-auto">
+              <div className="p-6 space-y-4">
+                <div>
+                  <label
+                    htmlFor="opname-bahan-select"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Pilih Bahan Baku
+                  </label>
+                  <select
+                    id="opname-bahan-select"
+                    value={opnameBahanId}
+                    onChange={(e) => {
+                      const next = bahanBaku.find((b) => b.id === e.target.value);
+                      if (next) applyOpnameSelection(next);
+                    }}
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  >
+                    {bahanBaku.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.nama} (Sistem: {formatNumber(b.stok)} {b.satuan})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] flex items-center justify-between gap-3 text-xs">
+                  <div>
+                    <span className="text-[#64748B] block">Stok Tercatat di Sistem</span>
+                    <span className="font-mono font-bold text-[#0F172A] text-base">
+                      {formatNumber(opnamePreview.stokSistem)} {opnameTarget.satuan}
+                    </span>
+                    {opnamePreview.pkg.pakai_kemasan && opnamePreview.pkg.isi_per_kemasan > 1 && (
+                      <span className="text-[11px] text-[#64748B] block">
+                        ≈ {(opnamePreview.stokSistem / opnamePreview.pkg.isi_per_kemasan).toFixed(1)}{' '}
+                        {opnamePreview.pkg.nama_kemasan}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOpnameActualInput(String(opnamePreview.stokSistem))}
+                    className="px-2.5 py-1.5 text-[11px] font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-lg shrink-0"
+                  >
+                    Samakan Sistem
+                  </button>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="opname-actual"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Stok Fisik Aktual ({opnameTarget.satuan})
+                  </label>
+                  <input
+                    id="opname-actual"
+                    type="number"
+                    step="any"
+                    required
+                    value={opnameActualInput}
+                    onChange={(e) => setOpnameActualInput(e.target.value)}
+                    placeholder="Masukkan jumlah stok fisik hasil hitung..."
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  />
+                  {opnamePreview.pkg.pakai_kemasan &&
+                    opnamePreview.pkg.isi_per_kemasan > 1 &&
+                    opnamePreview.isValid && (
+                      <p className="text-[11px] text-[#64748B] mt-1">
+                        Setara dengan ≈{' '}
+                        <span className="font-mono font-semibold text-[#0F172A]">
+                          {(opnamePreview.stokAktual / opnamePreview.pkg.isi_per_kemasan).toFixed(2)}{' '}
+                          {opnamePreview.pkg.nama_kemasan}
+                        </span>
+                      </p>
+                    )}
+                </div>
+
+                {/* Kalkulasi Otomatis Selisih */}
+                <div
+                  className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
+                    opnamePreview.selisih > 1e-6
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : opnamePreview.selisih < -1e-6
+                        ? 'bg-red-50 border-red-200 text-red-900'
+                        : 'bg-[#F4F8FB] border-[#DCE7F0] text-[#475569]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold">Selisih (Fisik - Sistem)</span>
+                    <span className="font-mono tabular-nums font-bold text-sm">
+                      {opnamePreview.selisih > 0 ? '+' : ''}
+                      {formatNumber(opnamePreview.selisih)} {opnameTarget.satuan}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span>
+                      {opnamePreview.selisih > 1e-6
+                        ? 'Surplus (stok fisik lebih banyak dari sistem)'
+                        : opnamePreview.selisih < -1e-6
+                          ? 'Defisit (stok fisik lebih sedikit dari sistem)'
+                          : 'Sesuai (tidak ada selisih stok)'}
+                    </span>
+                    {Math.abs(opnamePreview.dampakNilai) >= 1 && (
+                      <span className="font-mono font-semibold">
+                        Dampak: {opnamePreview.dampakNilai > 0 ? '+' : ''}
+                        {formatRupiah(opnamePreview.dampakNilai)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="opname-reason"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Alasan / Keterangan Opname
+                  </label>
+                  <select
+                    id="opname-reason"
+                    value={opnameReason}
+                    onChange={(e) => setOpnameReason(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  >
+                    {OPNAME_REASON_OPTIONS.map((reason) => (
+                      <option key={reason} value={reason}>
+                        {reason}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="opname-note"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Catatan Tambahan{' '}
+                    <span className="text-xs font-normal text-[#64748B]">(opsional)</span>
+                  </label>
+                  <input
+                    id="opname-note"
+                    type="text"
+                    value={opnameNote}
+                    onChange={(e) => setOpnameNote(e.target.value)}
+                    placeholder="Contoh: Cek rak penyimpanan shift malam"
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  />
+                </div>
+              </div>
+
+              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setOpnameOpen(false)}
+                  disabled={savingOpname}
+                  className="px-4 py-2 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD9E6] rounded-xl hover:bg-[#F4F8FB] transition-colors"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingOpname}
+                  className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors disabled:opacity-60"
+                >
+                  {savingOpname && <Loader2 className="w-4 h-4 animate-spin" />}
+                  Simpan Stock Opname
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Restock Produk Jadi Modal (terpusat di Stok & Bahan Baku) */}
+      {menuRestockTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="inv-menu-restock-title"
+        >
+          <div className="w-full max-w-md bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden">
+            <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-[#E6EEF5]">
+              <div>
+                <h2 id="inv-menu-restock-title" className="text-lg font-bold text-[#0F172A]">
+                  Restock Produk Jadi
+                </h2>
+                <p className="text-xs text-[#475569] mt-0.5">{menuRestockTarget.nama}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMenuRestockTarget(null)}
+                disabled={savingMenuRestock}
+                aria-label="Tutup form restock produk jadi"
+                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveMenuRestock}>
+              <div className="p-6 space-y-4">
+                <div className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] flex items-center justify-between text-xs">
+                  <span className="text-[#64748B]">Stok Saat Ini</span>
+                  <span className="font-mono font-semibold text-[#0F172A] text-sm">
+                    {formatNumber(menuRestockTarget.stok_langsung)} pcs
+                  </span>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="inv-menu-restock-qty"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Jumlah Stok Masuk (Pcs)
+                  </label>
+                  <input
+                    id="inv-menu-restock-qty"
+                    type="number"
+                    min="1"
+                    step="any"
+                    required
+                    value={menuRestockQty}
+                    onChange={(e) => setMenuRestockQty(e.target.value)}
+                    placeholder="Contoh: 24"
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="inv-menu-restock-note"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Catatan / Supplier{' '}
+                    <span className="text-xs font-normal text-[#64748B]">(opsional)</span>
+                  </label>
+                  <input
+                    id="inv-menu-restock-note"
+                    type="text"
+                    value={menuRestockCatatan}
+                    onChange={(e) => setMenuRestockCatatan(e.target.value)}
+                    placeholder="Contoh: Supplier Minuman / Nota #11"
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
+                  />
+                </div>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={menuRestockCatatKas}
+                    onChange={(e) => setMenuRestockCatatKas(e.target.checked)}
+                    className="mt-0.5 rounded border-[#CBD9E6] text-[#00A2E8] focus:ring-[#00A2E8]"
+                  />
+                  <span className="text-xs text-[#475569] leading-relaxed">
+                    Catat sebagai{' '}
+                    <span className="font-semibold text-[#0F172A]">Pengeluaran Kas Kulakan</span>.
+                  </span>
+                </label>
+
+                {menuRestockCatatKas && (
+                  <div>
+                    <label
+                      htmlFor="inv-menu-restock-cost"
+                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                    >
+                      Harga Beli per Pcs (Rp)
+                    </label>
+                    <input
+                      id="inv-menu-restock-cost"
+                      type="number"
+                      min="0"
+                      step="1"
+                      required
+                      value={menuRestockHarga}
+                      onChange={(e) => setMenuRestockHarga(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A]"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setMenuRestockTarget(null)}
+                  disabled={savingMenuRestock}
+                  className="px-4 py-2 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD9E6] rounded-xl"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingMenuRestock}
+                  className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl disabled:opacity-60"
+                >
+                  {savingMenuRestock && <Loader2 className="w-4 h-4 animate-spin" />}
+                  Simpan Restock
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Stock Opname Produk Jadi Modal */}
+      {menuOpnameTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="inv-menu-opname-title"
+        >
+          <div className="w-full max-w-md bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden">
+            <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-[#E6EEF5]">
+              <div>
+                <h2 id="inv-menu-opname-title" className="text-lg font-bold text-[#0F172A]">
+                  Stock Opname Produk Jadi
+                </h2>
+                <p className="text-xs text-[#475569] mt-0.5">{menuOpnameTarget.nama}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMenuOpnameTarget(null)}
+                disabled={savingMenuOpname}
+                aria-label="Tutup form opname produk jadi"
+                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveMenuOpname}>
+              <div className="p-6 space-y-4">
+                <div className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] flex items-center justify-between text-xs">
+                  <span className="text-[#64748B]">Stok Tercatat di Sistem</span>
+                  <span className="font-mono font-bold text-[#0F172A] text-sm">
+                    {formatNumber(menuOpnameTarget.stok_langsung)} pcs
+                  </span>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="inv-menu-opname-actual"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Stok Fisik Aktual (Pcs)
+                  </label>
+                  <input
+                    id="inv-menu-opname-actual"
+                    type="number"
+                    step="any"
+                    required
+                    value={menuOpnameActual}
+                    onChange={(e) => setMenuOpnameActual(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A]"
+                  />
+                </div>
+
+                {menuOpnameActual.trim() !== '' && Number.isFinite(Number(menuOpnameActual)) && (
+                  <div className="p-3 rounded-xl bg-[#E8F7FE]/70 border border-[#CBEAF9] flex items-center justify-between text-xs">
+                    <span className="text-[#475569]">Selisih (Fisik - Sistem)</span>
+                    <span className="font-mono font-bold text-[#0077AD]">
+                      {Number(menuOpnameActual) - Number(menuOpnameTarget.stok_langsung ?? 0) > 0
+                        ? '+'
+                        : ''}
+                      {formatNumber(
+                        Number(menuOpnameActual) - Number(menuOpnameTarget.stok_langsung ?? 0)
+                      )}{' '}
+                      pcs
+                    </span>
+                  </div>
+                )}
+
+                <div>
+                  <label
+                    htmlFor="inv-menu-opname-reason"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Alasan Opname
+                  </label>
+                  <select
+                    id="inv-menu-opname-reason"
+                    value={menuOpnameReason}
+                    onChange={(e) => setMenuOpnameReason(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
+                  >
+                    {OPNAME_REASON_OPTIONS.map((reason) => (
+                      <option key={reason} value={reason}>
+                        {reason}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="inv-menu-opname-note"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Catatan Tambahan{' '}
+                    <span className="text-xs font-normal text-[#64748B]">(opsional)</span>
+                  </label>
+                  <input
+                    id="inv-menu-opname-note"
+                    type="text"
+                    value={menuOpnameNote}
+                    onChange={(e) => setMenuOpnameNote(e.target.value)}
+                    placeholder="Keterangan tambahan..."
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
+                  />
+                </div>
+              </div>
+
+              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setMenuOpnameTarget(null)}
+                  disabled={savingMenuOpname}
+                  className="px-4 py-2 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD9E6] rounded-xl"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingMenuOpname}
+                  className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl disabled:opacity-60"
+                >
+                  {savingMenuOpname && <Loader2 className="w-4 h-4 animate-spin" />}
+                  Simpan Opname
                 </button>
               </div>
             </form>
@@ -1708,7 +4236,10 @@ export function InventoryPage({
             <form onSubmit={handleSaveWaste} className="flex-1 overflow-y-auto">
               <div className="p-6 space-y-4">
                 <div>
-                  <label htmlFor="inv-waste-source-type" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                  <label
+                    htmlFor="inv-waste-source-type"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
                     Sumber Item
                   </label>
                   <select
@@ -1727,9 +4258,8 @@ export function InventoryPage({
                           String(Math.round(qtyNum * Number(first.harga_modal_satuan ?? 0)))
                         );
                       } else if (nextType === 'menu') {
-                        const produkJadi = menus.filter((m) => m.is_produk_jadi);
-                        if (produkJadi.length > 0) {
-                          const first = produkJadi[0];
+                        if (produkJadiMenus.length > 0) {
+                          const first = produkJadiMenus[0];
                           setWasteSourceId(first.id);
                           setWasteNamaItem(first.nama);
                           setWasteSatuan('pcs');
@@ -1744,14 +4274,17 @@ export function InventoryPage({
                     className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                   >
                     <option value="bahan">Bahan Baku ({bahanBaku.length})</option>
-                    <option value="menu">Menu Produk Jadi ({menus.filter((m) => m.is_produk_jadi).length})</option>
+                    <option value="menu">Menu Produk Jadi ({produkJadiMenus.length})</option>
                     <option value="manual">Input Manual</option>
                   </select>
                 </div>
 
                 {wasteSourceType === 'bahan' && bahanBaku.length > 0 && (
                   <div>
-                    <label htmlFor="inv-waste-bahan-select" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    <label
+                      htmlFor="inv-waste-bahan-select"
+                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                    >
                       Pilih Bahan Baku
                     </label>
                     <select
@@ -1782,7 +4315,10 @@ export function InventoryPage({
 
                 {wasteSourceType === 'menu' && (
                   <div>
-                    <label htmlFor="inv-waste-menu-select" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    <label
+                      htmlFor="inv-waste-menu-select"
+                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                    >
                       Pilih Produk Jadi
                     </label>
                     <select
@@ -1800,19 +4336,20 @@ export function InventoryPage({
                       }}
                       className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
                     >
-                      {menus
-                        .filter((m) => m.is_produk_jadi)
-                        .map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.nama} (Stok: {formatNumber(m.stok_langsung)} pcs)
-                          </option>
-                        ))}
+                      {produkJadiMenus.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.nama} (Stok: {formatNumber(m.stok_langsung)} pcs)
+                        </option>
+                      ))}
                     </select>
                   </div>
                 )}
 
                 <div>
-                  <label htmlFor="inv-waste-nama" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                  <label
+                    htmlFor="inv-waste-nama"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
                     Nama Item
                   </label>
                   <input
@@ -1828,7 +4365,10 @@ export function InventoryPage({
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label htmlFor="inv-waste-qty" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    <label
+                      htmlFor="inv-waste-qty"
+                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                    >
                       Jumlah
                     </label>
                     <input
@@ -1860,7 +4400,10 @@ export function InventoryPage({
                     />
                   </div>
                   <div>
-                    <label htmlFor="inv-waste-satuan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    <label
+                      htmlFor="inv-waste-satuan"
+                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                    >
                       Satuan
                     </label>
                     <input
@@ -1875,7 +4418,10 @@ export function InventoryPage({
                 </div>
 
                 <div>
-                  <label htmlFor="inv-waste-kerugian" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                  <label
+                    htmlFor="inv-waste-kerugian"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
                     Estimasi Kerugian (Rp)
                   </label>
                   <input
@@ -1892,7 +4438,10 @@ export function InventoryPage({
                 </div>
 
                 <div>
-                  <label htmlFor="inv-waste-keterangan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                  <label
+                    htmlFor="inv-waste-keterangan"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
                     Keterangan / Penyebab
                   </label>
                   <input

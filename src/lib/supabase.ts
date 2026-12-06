@@ -76,11 +76,13 @@ export function generateQueueCode(): string {
 
 export interface Profile {
   id: string;
+  store_id?: string | null;
   username?: string | null;
   email?: string | null;
   nama_toko: string | null;
   nama_pemilik?: string | null;
   tagline_toko?: string | null;
+  header_struk?: string | null;
   alamat_toko?: string | null;
   telepon_toko?: string | null;
   footer_struk?: string | null;
@@ -93,8 +95,34 @@ export interface Profile {
   tampilkan_footer?: boolean | null;
   pajak_aktif?: boolean | null;
   pajak_persen?: number | null;
+  pajak_inklusif?: boolean | null;
+  mode_pajak?: string | null;
   service_aktif?: boolean | null;
   service_persen?: number | null;
+  service_inklusif?: boolean | null;
+  mode_service?: string | null;
+  metode_tunai_aktif?: boolean | null;
+  tunai_aktif?: boolean | null;
+  metode_qris_aktif?: boolean | null;
+  qris_aktif?: boolean | null;
+  metode_transfer_aktif?: boolean | null;
+  transfer_aktif?: boolean | null;
+  qris_payload?: string | null;
+  payload_qris?: string | null;
+  qris_merchant_payload?: string | null;
+  qris_static?: string | null;
+  bank_nama?: string | null;
+  nama_bank?: string | null;
+  bank_no_rekening?: string | null;
+  no_rekening?: string | null;
+  bank_atas_nama?: string | null;
+  atas_nama_rekening?: string | null;
+  online_menu_aktif?: boolean | null;
+  online_order_aktif?: boolean | null;
+  online_catatan_aktif?: boolean | null;
+  online_meja_wajib?: boolean | null;
+  online_catatan_aturan?: string | null;
+  online_catatan_placeholder?: string | null;
   owner_pin: string | null;
   pin_owner?: string | null;
   pertanyaan_keamanan?: string | null;
@@ -109,6 +137,8 @@ export interface Karyawan {
   user_id: string;
   nama: string;
   peran?: string | null;
+  role?: string | null;
+  jabatan?: string | null;
   pin: string;
   aktif?: boolean | null;
   is_active?: boolean | null;
@@ -154,6 +184,8 @@ export interface BahanBaku {
   nama: string;
   satuan: string;
   stok: number;
+  stok_minimum?: number | null;
+  min_stok?: number | null;
   harga_modal_satuan: number;
   harga_beli_per_satuan?: number | null;
   pakai_kemasan: boolean;
@@ -263,6 +295,8 @@ export interface Transaksi {
   metode_pembayaran?: string | null;
   nama_kasir: string;
   nama_pelanggan?: string | null;
+  nomor_meja?: string | null;
+  meja?: string | null;
   is_void?: boolean | null;
   alasan_void?: string | null;
   items_json: string;
@@ -297,6 +331,16 @@ export interface ShiftKasir {
   total_penjualan?: number | null;
   total_penjualan_tunai?: number | null;
   total_penjualan_non_tunai?: number | null;
+  total_pengeluaran?: number | null;
+  pengeluaran_kas?: number | null;
+  kas_akhir_sistem?: number | null;
+  kas_sistem?: number | null;
+  kas_diharapkan?: number | null;
+  expected_cash?: number | null;
+  kas_akhir_aktual?: number | null;
+  kas_aktual?: number | null;
+  actual_cash?: number | null;
+  kas_fisik?: number | null;
   selisih_kas?: number | null;
   catatan?: string | null;
   status?: string | null;
@@ -328,6 +372,7 @@ export interface LogStok {
   local_id?: number | null;
   user_id: string;
   bahan_id?: string | null;
+  bahan_baku_id?: string | null;
   bahan_local_id?: number | null;
   bahan_baku_local_id?: number | null;
   menu_id?: string | null;
@@ -347,6 +392,8 @@ export interface LogStok {
   tanggal?: number | string | null;
   keterangan?: string | null;
   catatan?: string | null;
+  referensi?: string | null;
+  no_order?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -507,6 +554,19 @@ const COLUMN_ALIAS_MAP: Record<string, string> = {
   keterangan: 'catatan',
   total_kerugian: 'nilai_kerugian',
   nilai_kerugian: 'estimasi_kerugian',
+  qris_payload: 'payload_qris',
+  payload_qris: 'qris_merchant_payload',
+  qris_merchant_payload: 'qris_static',
+  bank_nama: 'nama_bank',
+  bank_no_rekening: 'no_rekening',
+  bank_atas_nama: 'atas_nama_rekening',
+  metode_tunai_aktif: 'tunai_aktif',
+  metode_qris_aktif: 'qris_aktif',
+  metode_transfer_aktif: 'transfer_aktif',
+  online_menu_aktif: 'online_order_aktif',
+  online_catatan_aturan: 'online_catatan_placeholder',
+  header_struk: 'tagline_toko',
+  peran: 'role',
 };
 
 export function getErrorMessage(err: unknown, fallback: string): string {
@@ -690,11 +750,12 @@ export async function insertLogStok(params: {
   isiPerKemasan?: number | null;
   oleh?: string;
   keterangan?: string;
+  waktu?: number;
   cloudId?: string;
 }): Promise<{ cloudId: string; localId: number }> {
   const cloudId = params.cloudId ?? generateCloudId();
   const localId = generateLocalId();
-  const nowMs = Date.now();
+  const nowMs = params.waktu ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
   await adaptiveMutate(
@@ -805,6 +866,7 @@ export interface AdjustBahanStockParams {
   qtyKemasan?: number | null;
   isiPerKemasan?: number | null;
   cloudId?: string;
+  oleh?: string;
   keterangan?: string;
   jenisAktivitas?: string;
   skipLog?: boolean;
@@ -830,72 +892,84 @@ export async function sesuaikanStokBahan(params: AdjustBahanStockParams): Promis
   const nextStock = currentStock + params.delta;
   const localId = typedRow?.local_id ?? null;
 
-  const rpcCandidates: Array<Record<string, unknown>> = [
-    ...(localId !== null
-      ? [
-          {
-            p_user_id: params.userId,
-            p_local_id: localId,
-            p_delta: params.delta,
-          },
-        ]
-      : []),
-    {
-      p_bahan_id: params.bahanId,
-      p_user_id: params.userId,
-      p_delta: params.delta,
-      p_harga_modal_baru: params.hargaModalBaru ?? null,
-      p_cloud_id: cloudId,
-      p_keterangan: keterangan,
-    },
-    {
-      p_bahan_id: params.bahanId,
-      p_delta: params.delta,
-      p_harga_modal_satuan: params.hargaModalBaru ?? null,
-      p_cloud_id: cloudId,
-    },
-    {
-      p_bahan_id: params.bahanId,
-      p_jumlah: params.delta,
-      p_cloud_id: cloudId,
-    },
-    {
-      bahan_id: params.bahanId,
-      delta: params.delta,
-      cloud_id: cloudId,
-    },
-  ];
-
   let usedFallback = true;
 
-  for (const args of rpcCandidates) {
-    const { error } = await supabase.rpc('sesuaikan_stok_bahan', args);
-    if (!error) {
-      usedFallback = false;
-      break;
-    }
-    const isSignatureMismatch =
-      error.code === 'PGRST202' ||
-      error.message?.toLowerCase().includes('could not find the function');
-    if (!isSignatureMismatch) {
-      throw toThrownError(error);
-    }
-  }
+  if (Math.abs(params.delta) > 1e-9) {
+    const rpcCandidates: Array<Record<string, unknown>> = [
+      ...(localId !== null
+        ? [
+            {
+              p_user_id: params.userId,
+              p_local_id: localId,
+              p_delta: params.delta,
+            },
+          ]
+        : []),
+      {
+        p_bahan_id: params.bahanId,
+        p_user_id: params.userId,
+        p_delta: params.delta,
+        p_harga_modal_baru: params.hargaModalBaru ?? null,
+        p_cloud_id: cloudId,
+        p_keterangan: keterangan,
+      },
+      {
+        p_bahan_id: params.bahanId,
+        p_delta: params.delta,
+        p_harga_modal_satuan: params.hargaModalBaru ?? null,
+        p_cloud_id: cloudId,
+      },
+      {
+        p_bahan_id: params.bahanId,
+        p_jumlah: params.delta,
+        p_cloud_id: cloudId,
+      },
+      {
+        bahan_id: params.bahanId,
+        delta: params.delta,
+        cloud_id: cloudId,
+      },
+    ];
 
-  if (usedFallback) {
-    const updatePayload: Record<string, unknown> = {
-      stok: nextStock,
-      cloud_id: typedRow?.cloud_id ?? params.bahanId,
-      local_id: localId ?? generateLocalId(),
-      updated_at: new Date().toISOString(),
-    };
-    if (params.hargaModalBaru !== undefined && Number.isFinite(params.hargaModalBaru)) {
-      updatePayload.harga_modal_satuan = Math.max(0, Number(params.hargaModalBaru.toFixed(2)));
+    for (const args of rpcCandidates) {
+      const { error } = await supabase.rpc('sesuaikan_stok_bahan', args);
+      if (!error) {
+        usedFallback = false;
+        break;
+      }
+      const isSignatureMismatch =
+        error.code === 'PGRST202' ||
+        error.message?.toLowerCase().includes('could not find the function');
+      if (!isSignatureMismatch) {
+        throw toThrownError(error);
+      }
     }
 
-    await adaptiveMutate('update', 'bahan_baku', updatePayload, {
-      eq: { id: params.bahanId, user_id: params.userId },
-    });
+    if (usedFallback) {
+      const updatePayload: Record<string, unknown> = {
+        stok: nextStock,
+        cloud_id: typedRow?.cloud_id ?? params.bahanId,
+        local_id: localId ?? generateLocalId(),
+        updated_at: new Date().toISOString(),
+      };
+      if (params.hargaModalBaru !== undefined && Number.isFinite(params.hargaModalBaru)) {
+        updatePayload.harga_modal_satuan = Math.max(0, Number(params.hargaModalBaru.toFixed(2)));
+      }
+
+      await adaptiveMutate('update', 'bahan_baku', updatePayload, {
+        eq: { id: params.bahanId, user_id: params.userId },
+      });
+    } else if (params.hargaModalBaru !== undefined && Number.isFinite(params.hargaModalBaru)) {
+      await adaptiveMutate(
+        'update',
+        'bahan_baku',
+        {
+          harga_modal_satuan: Math.max(0, Number(params.hargaModalBaru.toFixed(2))),
+          updated_at: new Date().toISOString(),
+        },
+        { eq: { id: params.bahanId, user_id: params.userId } }
+      );
+    }
   } else if (params.hargaModalBaru !== undefined && Number.isFinite(params.hargaModalBaru)) {
     await adaptiveMutate(
       'update',
@@ -922,7 +996,7 @@ export async function sesuaikanStokBahan(params: AdjustBahanStockParams): Promis
       stokSesudah: nextStock,
       qtyKemasan: params.qtyKemasan ?? null,
       isiPerKemasan: params.isiPerKemasan ?? null,
-      oleh: 'Owner (Backoffice)',
+      oleh: params.oleh ?? 'Owner (Backoffice)',
       keterangan,
       cloudId,
     });
@@ -936,6 +1010,7 @@ export interface AdjustMenuStockParams {
   menuId: string;
   delta: number;
   cloudId?: string;
+  oleh?: string;
   keterangan?: string;
   jenisAktivitas?: string;
   skipLog?: boolean;
@@ -961,68 +1036,70 @@ export async function sesuaikanStokMenu(params: AdjustMenuStockParams): Promise<
   const nextStock = currentStock + params.delta;
   const localId = typedRow?.local_id ?? null;
 
-  const rpcCandidates: Array<Record<string, unknown>> = [
-    ...(localId !== null
-      ? [
-          {
-            p_user_id: params.userId,
-            p_local_id: localId,
-            p_delta: params.delta,
-          },
-        ]
-      : []),
-    {
-      p_menu_id: params.menuId,
-      p_user_id: params.userId,
-      p_delta: params.delta,
-      p_cloud_id: cloudId,
-      p_keterangan: keterangan,
-    },
-    {
-      p_menu_id: params.menuId,
-      p_delta: params.delta,
-      p_cloud_id: cloudId,
-    },
-    {
-      p_menu_id: params.menuId,
-      p_jumlah: params.delta,
-      p_cloud_id: cloudId,
-    },
-    {
-      menu_id: params.menuId,
-      delta: params.delta,
-      cloud_id: cloudId,
-    },
-  ];
-
   let usedFallback = true;
 
-  for (const args of rpcCandidates) {
-    const { error } = await supabase.rpc('sesuaikan_stok_menu', args);
-    if (!error) {
-      usedFallback = false;
-      break;
-    }
-    const isSignatureMismatch =
-      error.code === 'PGRST202' ||
-      error.message?.toLowerCase().includes('could not find the function');
-    if (!isSignatureMismatch) {
-      throw toThrownError(error);
-    }
-  }
-
-  if (usedFallback) {
-    await adaptiveMutate(
-      'update',
-      'menus',
+  if (Math.abs(params.delta) > 1e-9) {
+    const rpcCandidates: Array<Record<string, unknown>> = [
+      ...(localId !== null
+        ? [
+            {
+              p_user_id: params.userId,
+              p_local_id: localId,
+              p_delta: params.delta,
+            },
+          ]
+        : []),
       {
-        stok_langsung: nextStock,
-        cloud_id: typedRow?.cloud_id ?? params.menuId,
-        local_id: localId ?? generateLocalId(),
-        updated_at: new Date().toISOString(),
+        p_menu_id: params.menuId,
+        p_user_id: params.userId,
+        p_delta: params.delta,
+        p_cloud_id: cloudId,
+        p_keterangan: keterangan,
       },
-      { eq: { id: params.menuId, user_id: params.userId } }
-    );
+      {
+        p_menu_id: params.menuId,
+        p_delta: params.delta,
+        p_cloud_id: cloudId,
+      },
+      {
+        p_menu_id: params.menuId,
+        p_jumlah: params.delta,
+        p_cloud_id: cloudId,
+      },
+      {
+        menu_id: params.menuId,
+        delta: params.delta,
+        cloud_id: cloudId,
+      },
+    ];
+
+    for (const args of rpcCandidates) {
+      const { error } = await supabase.rpc('sesuaikan_stok_menu', args);
+      if (!error) {
+        usedFallback = false;
+        break;
+      }
+      const isSignatureMismatch =
+        error.code === 'PGRST202' ||
+        error.message?.toLowerCase().includes('could not find the function');
+      if (!isSignatureMismatch) {
+        throw toThrownError(error);
+      }
+    }
+
+    if (usedFallback) {
+      await adaptiveMutate(
+        'update',
+        'menus',
+        {
+          stok_langsung: nextStock,
+          cloud_id: typedRow?.cloud_id ?? params.menuId,
+          local_id: localId ?? generateLocalId(),
+          updated_at: new Date().toISOString(),
+        },
+        { eq: { id: params.menuId, user_id: params.userId } }
+      );
+    }
   }
 
   if (!params.skipLog && (usedFallback || localId !== null)) {
@@ -1037,7 +1114,7 @@ export async function sesuaikanStokMenu(params: AdjustMenuStockParams): Promise<
       jumlahPerubahan: params.delta,
       stokSebelum: currentStock,
       stokSesudah: nextStock,
-      oleh: 'Owner (Backoffice)',
+      oleh: params.oleh ?? 'Owner (Backoffice)',
       keterangan,
       cloudId,
     });
@@ -1149,3 +1226,123 @@ export async function catatWasteLog(params: {
 
   return { cloudId, localId };
 }
+
+function isMissingTableError(err: { code?: string; message?: string; details?: string } | null): boolean {
+  if (!err) return false;
+  const code = (err.code || '').toUpperCase();
+  const msg = `${err.message || ''} ${err.details || ''}`.toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('could not find the table') ||
+    (msg.includes('relation') && msg.includes('does not exist'))
+  );
+}
+
+export async function fetchPengaturanToko(userId: string): Promise<Partial<Profile> | null> {
+  if (!userId) return null;
+  try {
+    const resByUser = await supabase
+      .from('pengaturan_toko')
+      .select('*')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (!resByUser.error) {
+      return (resByUser.data as Partial<Profile> | null) ?? null;
+    }
+    if (isMissingTableError(resByUser.error)) {
+      return null;
+    }
+
+    const missingCol = extractMissingColumn(resByUser.error);
+    if (missingCol === 'user_id') {
+      const resById = await supabase
+        .from('pengaturan_toko')
+        .select('*')
+        .eq('id', userId)
+        .maybeSingle();
+      if (!resById.error) {
+        return (resById.data as Partial<Profile> | null) ?? null;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePengaturanToko(
+  userId: string,
+  fields: Record<string, unknown>
+): Promise<{ savedToProfiles: boolean; savedToPengaturanToko: boolean }> {
+  let savedToProfiles = false;
+  let savedToPengaturanToko = false;
+
+  const { data: existingProfile, error: checkErr } = await supabase
+    .from('profiles')
+    .select('id')
+    .eq('id', userId)
+    .maybeSingle();
+  if (checkErr) throw toThrownError(checkErr);
+
+  if (existingProfile) {
+    await adaptiveMutate('update', 'profiles', fields, { eq: { id: userId } });
+  } else {
+    await adaptiveMutate(
+      'upsert',
+      'profiles',
+      { id: userId, ...fields },
+      { onConflict: 'id' }
+    );
+  }
+  savedToProfiles = true;
+
+  // Sinkronisasi tambahan ke tabel pengaturan_toko apabila tersedia di skema Supabase
+  try {
+    const checkToko = await supabase
+      .from('pengaturan_toko')
+      .select('id')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (!checkToko.error) {
+      const existingToko = checkToko.data as { id?: string } | null;
+      if (existingToko?.id) {
+        await adaptiveMutate('update', 'pengaturan_toko', fields, {
+          eq: { id: existingToko.id },
+        });
+      } else {
+        await adaptiveMutate('insert', 'pengaturan_toko', {
+          id: userId,
+          cloud_id: userId,
+          user_id: userId,
+          ...fields,
+        });
+      }
+      savedToPengaturanToko = true;
+    } else if (!isMissingTableError(checkToko.error)) {
+      const missingCol = extractMissingColumn(checkToko.error);
+      if (missingCol === 'user_id') {
+        const checkById = await supabase
+          .from('pengaturan_toko')
+          .select('id')
+          .eq('id', userId)
+          .maybeSingle();
+        if (!checkById.error) {
+          if (checkById.data) {
+            await adaptiveMutate('update', 'pengaturan_toko', fields, { eq: { id: userId } });
+          } else {
+            await adaptiveMutate('upsert', 'pengaturan_toko', { id: userId, ...fields }, { onConflict: 'id' });
+          }
+          savedToPengaturanToko = true;
+        }
+      }
+    }
+  } catch {
+    // Abaikan jika tabel pengaturan_toko belum ada di database
+  }
+
+  return { savedToProfiles, savedToPengaturanToko };
+}
+

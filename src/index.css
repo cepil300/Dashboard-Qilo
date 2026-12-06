@@ -28,3 +28,22 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+@media print {
+  body {
+    background-color: #FFFFFF !important;
+  }
+  aside,
+  header,
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  main {
+    padding: 0 !important;
+    max-width: 100% !important;
+  }
+}
+

@@ -1,22 +1,30 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  ArrowDownUp,
   Ban,
+  Banknote,
   Calendar,
   Clock,
+  CreditCard,
   Download,
+  Layers,
   Loader2,
+  Package,
+  PieChart,
   PlusCircle,
+  Printer,
+  QrCode,
   Receipt,
+  ReceiptText,
   RefreshCw,
   Search,
+  ShoppingBag,
   Trash2,
   TrendingUp,
   UserCheck,
   Wallet,
-  Layers,
   X,
-  ReceiptText,
 } from 'lucide-react';
 import {
   adaptiveMutate,
@@ -42,26 +50,36 @@ import {
   type WasteLog,
 } from '../lib/supabase';
 import {
+  computeTransaksiFinancials,
   downloadCsv,
   formatDateKey,
   formatDateTime,
   formatElapsedDuration,
+  formatHourKey,
   formatNumber,
   formatRupiah,
+  formatShortDateLabel,
   getSortableTimeMs,
+  normalizePaymentMethodCategory,
   normalizeTimestamp,
+  parseLocalDateBoundary,
   parseTransaksiItems,
   resolveOrderNumber,
+  toLocalDateInput,
+  type PaymentCategory,
 } from '../utils/format';
 import { resolveHoldOrderCode, stripOrderCodeFromNote } from '../utils/menuAvailability';
 import { ConfirmModal } from './ConfirmModal';
 import { SalesChart, type DailySalesPoint } from './SalesChart';
 
-type TimeRange = 'today' | '7d' | 'month' | 'all' | 'custom';
-type DashboardSubTab = 'transaksi' | 'pengeluaran' | 'waste' | 'shift';
+type TimeRange = 'today' | 'yesterday' | '7d' | '30d' | 'month' | 'all' | 'custom';
+type PaymentFilter = 'ALL' | 'Tunai' | 'QRIS' | 'Transfer';
+type DashboardSubTab = 'ringkasan' | 'produk' | 'operasional' | 'transaksi';
+type ProductSortBy = 'qty' | 'omzet';
 
 interface DashboardPageProps {
   userId?: string;
+  storeName?: string;
   transaksi: Transaksi[];
   pengeluaranKas?: PengeluaranKas[];
   wasteLog?: WasteLog[];
@@ -82,10 +100,19 @@ interface DashboardPageProps {
 
 const TIME_RANGES: { id: TimeRange; label: string }[] = [
   { id: 'today', label: 'Hari Ini' },
+  { id: 'yesterday', label: 'Kemarin' },
   { id: '7d', label: '7 Hari Terakhir' },
+  { id: '30d', label: '30 Hari Terakhir' },
   { id: 'month', label: 'Bulan Ini' },
   { id: 'all', label: 'Semua Waktu' },
-  { id: 'custom', label: 'Rentang Tanggal' },
+  { id: 'custom', label: 'Rentang Kustom' },
+];
+
+const PAYMENT_FILTERS: { id: PaymentFilter; label: string }[] = [
+  { id: 'ALL', label: 'Semua' },
+  { id: 'Tunai', label: 'Tunai' },
+  { id: 'QRIS', label: 'QRIS' },
+  { id: 'Transfer', label: 'Transfer' },
 ];
 
 const EXPENSE_CATEGORIES: Array<{ value: string; label: string }> = [
@@ -94,22 +121,6 @@ const EXPENSE_CATEGORIES: Array<{ value: string; label: string }> = [
   { value: 'GAJI', label: 'GAJI — Gaji & Bonus Karyawan' },
   { value: 'LAINNYA', label: 'LAINNYA — Pengeluaran Lain-Lain' },
 ];
-
-function toLocalDateInput(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-function parseLocalDateBoundary(dateStr: string, endOfDay: boolean): number | null {
-  if (!dateStr) return null;
-  const [y, m, d] = dateStr.split('-').map(Number);
-  if (!y || !m || !d) return null;
-  return endOfDay
-    ? new Date(y, m - 1, d, 23, 59, 59, 999).getTime()
-    : new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
-}
 
 function getExpenseAmount(p: PengeluaranKas): number {
   return Number(p.jumlah ?? p.nominal ?? 0);
@@ -144,7 +155,6 @@ function getWasteTime(w: WasteLog): number {
 }
 
 function hasShiftClosedTime(value?: string | number | null): boolean {
-  // Any timestamp after 1970-01-02 (avoids epoch-0 / timezone-offset placeholder dates)
   return getSortableTimeMs(value) > 86_400_000;
 }
 
@@ -281,8 +291,110 @@ function getShiftDeviceName(s: ShiftKasir): string {
   ).trim();
 }
 
+function formatTimeOnly(ts: number | string | null | undefined): string {
+  const ms = getSortableTimeMs(ts);
+  if (!ms) return '-';
+  return new Intl.DateTimeFormat('id-ID', {
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date(ms));
+}
+
+function formatDateOnly(ts: number | string | null | undefined): string {
+  const ms = getSortableTimeMs(ts);
+  if (!ms) return '-';
+  return new Intl.DateTimeFormat('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  }).format(new Date(ms));
+}
+
+function computeShiftCashSummary(
+  s: ShiftKasir,
+  allExpenses: PengeluaranKas[],
+  karyawanList: Karyawan[]
+): {
+  modalAwal: number;
+  penjualanTunai: number;
+  penjualanNonTunai: number;
+  totalPenjualan: number;
+  pengeluaranShift: number;
+  kasAkhirSistem: number;
+  kasAkhirAktual: number | null;
+  selisihKas: number | null;
+  active: boolean;
+} {
+  const active = isShiftActive(s);
+  const modalAwal = Number(s.modal_awal ?? 0);
+  const penjualanTunai = Number(s.total_penjualan_tunai ?? 0);
+  const penjualanNonTunai = Number(s.total_penjualan_non_tunai ?? 0);
+  const totalPenjualan = Number(
+    s.total_penjualan ?? penjualanTunai + penjualanNonTunai
+  );
+
+  const explicitExpense = s.total_pengeluaran ?? s.pengeluaran_kas;
+  let pengeluaranShift = Number(explicitExpense ?? 0);
+  if (explicitExpense === undefined || explicitExpense === null) {
+    const openMs = getSortableTimeMs(getShiftOpenTime(s));
+    const closeMs = getSortableTimeMs(getShiftCloseTime(s)) || Date.now();
+    const cashierLower = getShiftCashierName(s, karyawanList).trim().toLowerCase();
+    pengeluaranShift = allExpenses
+      .filter((p) => {
+        if (p.shift_id && (p.shift_id === s.id || p.shift_id === s.cloud_id)) return true;
+        if (!openMs) return false;
+        const pMs = getExpenseTime(p);
+        if (pMs < openMs || pMs > closeMs) return false;
+        const actor = getExpenseActor(p).trim().toLowerCase();
+        return !cashierLower || cashierLower === 'kasir' || actor === cashierLower;
+      })
+      .reduce((acc, p) => acc + getExpenseAmount(p), 0);
+  }
+
+  const explicitSystem =
+    s.kas_akhir_sistem ?? s.kas_sistem ?? s.kas_diharapkan ?? s.expected_cash;
+  const kasAkhirSistem =
+    explicitSystem !== undefined && explicitSystem !== null
+      ? Number(explicitSystem)
+      : modalAwal + penjualanTunai - pengeluaranShift;
+
+  const explicitActual =
+    s.kas_akhir_aktual ?? s.kas_aktual ?? s.actual_cash ?? s.kas_fisik;
+  const hasExplicitSelisih = s.selisih_kas !== undefined && s.selisih_kas !== null;
+  const rawSelisih = Number(s.selisih_kas ?? 0);
+
+  let kasAkhirAktual: number | null = null;
+  if (explicitActual !== undefined && explicitActual !== null) {
+    kasAkhirAktual = Number(explicitActual);
+  } else if (!active) {
+    kasAkhirAktual = kasAkhirSistem + rawSelisih;
+  }
+
+  const selisihKas: number | null =
+    kasAkhirAktual !== null
+      ? hasExplicitSelisih
+        ? rawSelisih
+        : kasAkhirAktual - kasAkhirSistem
+      : hasExplicitSelisih && !active
+        ? rawSelisih
+        : null;
+
+  return {
+    modalAwal,
+    penjualanTunai,
+    penjualanNonTunai,
+    totalPenjualan,
+    pengeluaranShift,
+    kasAkhirSistem,
+    kasAkhirAktual,
+    selisihKas,
+    active,
+  };
+}
+
 export function DashboardPage({
   userId,
+  storeName,
   transaksi,
   pengeluaranKas = [],
   wasteLog = [],
@@ -307,9 +419,11 @@ export function DashboardPage({
     return toLocalDateInput(d);
   });
   const [customEnd, setCustomEnd] = useState<string>(() => toLocalDateInput(new Date()));
-  const [subTab, setSubTab] = useState<DashboardSubTab>('transaksi');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [paymentFilter, setPaymentFilter] = useState<string>('ALL');
+  const [paymentFilter, setPaymentFilter] = useState<PaymentFilter>('ALL');
+  const [globalSearch, setGlobalSearch] = useState('');
+  const [subTab, setSubTab] = useState<DashboardSubTab>('ringkasan');
+  const [productSearch, setProductSearch] = useState('');
+  const [productSortBy, setProductSortBy] = useState<ProductSortBy>('qty');
   const [selectedReceipt, setSelectedReceipt] = useState<Transaksi | null>(null);
 
   // Void Transaction state inside Receipt Modal
@@ -348,11 +462,15 @@ export function DashboardPage({
   // Shift Kasir Detail modal state
   const [selectedShift, setSelectedShift] = useState<ShiftKasir | null>(null);
 
-  const isInRange = useMemo(() => {
+  const periodBounds = useMemo(() => {
     const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+    const startOfYesterday = startOfToday - 24 * 60 * 60 * 1000;
+    const endOfYesterday = startOfToday - 1;
     const startOf7Days = startOfToday - 6 * 24 * 60 * 60 * 1000;
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+    const startOf30Days = startOfToday - 29 * 24 * 60 * 60 * 1000;
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0).getTime();
 
     const rawStartMs = range === 'custom' ? parseLocalDateBoundary(customStart, false) : null;
     const rawEndMs = range === 'custom' ? parseLocalDateBoundary(customEnd, true) : null;
@@ -365,42 +483,92 @@ export function DashboardPage({
         ? parseLocalDateBoundary(customStart, true)
         : rawEndMs;
 
-    return (ms: number): boolean => {
-      if (range === 'all') return true;
-      if (!ms) return false;
-      if (range === 'today') return ms >= startOfToday;
-      if (range === '7d') return ms >= startOf7Days;
-      if (range === 'month') return ms >= startOfMonth;
-      if (range === 'custom') {
-        if (customStartMs !== null && ms < customStartMs) return false;
-        if (customEndMs !== null && ms > customEndMs) return false;
+    let startMs: number | null = null;
+    let endMs: number | null = null;
+    let label = 'Semua Waktu';
+
+    if (range === 'today') {
+      startMs = startOfToday;
+      endMs = endOfToday;
+      label = `Hari Ini (${formatShortDateLabel(toLocalDateInput(now))})`;
+    } else if (range === 'yesterday') {
+      startMs = startOfYesterday;
+      endMs = endOfYesterday;
+      label = `Kemarin (${formatShortDateLabel(toLocalDateInput(new Date(startOfYesterday)))})`;
+    } else if (range === '7d') {
+      startMs = startOf7Days;
+      endMs = endOfToday;
+      label = '7 Hari Terakhir';
+    } else if (range === '30d') {
+      startMs = startOf30Days;
+      endMs = endOfToday;
+      label = '30 Hari Terakhir';
+    } else if (range === 'month') {
+      startMs = startOfMonth;
+      endMs = endOfToday;
+      label = 'Bulan Ini';
+    } else if (range === 'custom') {
+      startMs = customStartMs;
+      endMs = customEndMs;
+      const sLabel = customStart ? formatShortDateLabel(customStart) : 'Awal';
+      const eLabel = customEnd ? formatShortDateLabel(customEnd) : 'Sekarang';
+      label = `${sLabel} – ${eLabel}`;
+    }
+
+    const isSingleDay =
+      range === 'today' ||
+      range === 'yesterday' ||
+      (range === 'custom' &&
+        Boolean(customStart) &&
+        Boolean(customEnd) &&
+        customStart === customEnd);
+
+    return {
+      startMs,
+      endMs,
+      label,
+      isSingleDay,
+      isInRange: (ms: number): boolean => {
+        if (range === 'all') return true;
+        if (!ms) return false;
+        if (startMs !== null && ms < startMs) return false;
+        if (endMs !== null && ms > endMs) return false;
         return true;
-      }
-      return true;
+      },
     };
   }, [range, customStart, customEnd]);
 
-  const rangeFiltered = useMemo(
-    () => transaksi.filter((t) => isInRange(normalizeTimestamp(t.tanggal))),
-    [transaksi, isInRange]
+  const rangeTransaksi = useMemo(
+    () => transaksi.filter((t) => periodBounds.isInRange(normalizeTimestamp(t.tanggal))),
+    [transaksi, periodBounds]
   );
 
+  // Filtered by Period AND Global Payment Method (drives KPIs, Chart, Products, Transactions)
+  const filteredTransaksi = useMemo(() => {
+    if (paymentFilter === 'ALL') return rangeTransaksi;
+    return rangeTransaksi.filter(
+      (t) => normalizePaymentMethodCategory(t.metode_bayar) === paymentFilter
+    );
+  }, [rangeTransaksi, paymentFilter]);
+
   const rangePengeluaran = useMemo(
-    () => pengeluaranKas.filter((p) => isInRange(getExpenseTime(p))),
-    [pengeluaranKas, isInRange]
+    () => pengeluaranKas.filter((p) => periodBounds.isInRange(getExpenseTime(p))),
+    [pengeluaranKas, periodBounds]
   );
 
   const rangeWaste = useMemo(
     () =>
-      wasteLog.filter((w) => isInRange(getSortableTimeMs(w.waktu ?? w.tanggal ?? w.created_at))),
-    [wasteLog, isInRange]
+      wasteLog.filter((w) =>
+        periodBounds.isInRange(getSortableTimeMs(w.waktu ?? w.tanggal ?? w.created_at))
+      ),
+    [wasteLog, periodBounds]
   );
 
   const rangeShifts = useMemo(() => {
     const filtered = shiftKasir.filter(
       (s) =>
-        isInRange(getSortableTimeMs(getShiftOpenTime(s))) ||
-        (range !== 'custom' && isShiftActive(s))
+        periodBounds.isInRange(getSortableTimeMs(getShiftOpenTime(s))) ||
+        (range !== 'custom' && range !== 'yesterday' && isShiftActive(s))
     );
     return filtered.sort((a, b) => {
       const aActive = isShiftActive(a) ? 1 : 0;
@@ -410,23 +578,285 @@ export function DashboardPage({
         getSortableTimeMs(getShiftOpenTime(b)) - getSortableTimeMs(getShiftOpenTime(a))
       );
     });
-  }, [shiftKasir, isInRange, range]);
+  }, [shiftKasir, periodBounds, range]);
 
-  const paymentMethods = useMemo(() => {
-    const set = new Set<string>();
-    rangeFiltered.forEach((t) => {
-      if (t.metode_bayar?.trim()) set.add(t.metode_bayar.trim());
-    });
-    return Array.from(set).sort();
-  }, [rangeFiltered]);
+  const metrics = useMemo(() => {
+    let subtotal = 0;
+    let diskon = 0;
+    let pajak = 0;
+    let service = 0;
+    let omzet = 0;
+    let hpp = 0;
+    let activeCount = 0;
+    let voidCount = 0;
 
-  const tableRows = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return rangeFiltered.filter((t) => {
-      if (paymentFilter !== 'ALL' && (t.metode_bayar || '').trim() !== paymentFilter) {
-        return false;
+    for (const t of filteredTransaksi) {
+      if (t.is_void) {
+        voidCount += 1;
+        continue;
       }
-      if (!q) return true;
+      const fin = computeTransaksiFinancials(t);
+      activeCount += 1;
+      subtotal += fin.subtotal;
+      diskon += fin.diskon;
+      pajak += fin.pajak;
+      service += fin.service;
+      omzet += fin.totalBayar;
+      hpp += fin.totalHpp;
+    }
+
+    const labaKotor = omzet - hpp;
+    const totalPengeluaran = rangePengeluaran.reduce((acc, p) => acc + getExpenseAmount(p), 0);
+    const totalWaste = rangeWaste.reduce((acc, w) => acc + getWasteLoss(w), 0);
+    const labaBersih = labaKotor - totalPengeluaran;
+    const aov = activeCount > 0 ? Math.round(omzet / activeCount) : 0;
+
+    return {
+      subtotal,
+      diskon,
+      pajak,
+      service,
+      omzet,
+      hpp,
+      labaKotor,
+      totalPengeluaran,
+      totalWaste,
+      labaBersih,
+      activeCount,
+      voidCount,
+      aov,
+    };
+  }, [filteredTransaksi, rangePengeluaran, rangeWaste]);
+
+  // Payment method summary (Tunai, QRIS, Transfer, plus Lainnya if present)
+  const paymentSummary = useMemo(() => {
+    const map = new Map<PaymentCategory, { count: number; total: number }>();
+    map.set('Tunai', { count: 0, total: 0 });
+    map.set('QRIS', { count: 0, total: 0 });
+    map.set('Transfer', { count: 0, total: 0 });
+
+    let totalOmzet = 0;
+    for (const t of filteredTransaksi) {
+      if (t.is_void) continue;
+      const cat = normalizePaymentMethodCategory(t.metode_bayar);
+      const bayar = Number(t.total_bayar ?? 0);
+      totalOmzet += bayar;
+      const entry = map.get(cat) ?? { count: 0, total: 0 };
+      entry.count += 1;
+      entry.total += bayar;
+      map.set(cat, entry);
+    }
+
+    return Array.from(map.entries()).map(([method, info]) => ({
+      method,
+      count: info.count,
+      total: info.total,
+      pct: totalOmzet > 0 ? (info.total / totalOmzet) * 100 : 0,
+    }));
+  }, [filteredTransaksi]);
+
+  // Dynamic Chart Series (hourly when Today / Yesterday / 1-day Custom, daily when multi-day)
+  const chartSeries = useMemo<DailySalesPoint[]>(() => {
+    const activeTxs = filteredTransaksi.filter((t) => !t.is_void);
+    if (activeTxs.length === 0) return [];
+
+    if (periodBounds.isSingleDay) {
+      const hourMap = new Map<number, { omzet: number; laba: number; count: number }>();
+      let minHour = 23;
+      let maxHour = 0;
+
+      for (const t of activeTxs) {
+        const ms = normalizeTimestamp(t.tanggal);
+        if (!ms) continue;
+        const h = new Date(ms).getHours();
+        if (h < minHour) minHour = h;
+        if (h > maxHour) maxHour = h;
+        const fin = computeTransaksiFinancials(t);
+        const existing = hourMap.get(h) ?? { omzet: 0, laba: 0, count: 0 };
+        existing.omzet += fin.totalBayar;
+        existing.laba += fin.labaKotor;
+        existing.count += 1;
+        hourMap.set(h, existing);
+      }
+
+      const startHour = Math.min(8, minHour);
+      const endHour = Math.max(21, maxHour);
+      const result: DailySalesPoint[] = [];
+      for (let h = startHour; h <= endHour; h += 1) {
+        const key = `${String(h).padStart(2, '0')}:00`;
+        const val = hourMap.get(h) ?? { omzet: 0, laba: 0, count: 0 };
+        result.push({
+          dateKey: key,
+          label: key,
+          omzet: val.omzet,
+          laba: val.laba,
+          count: val.count,
+        });
+      }
+      return result;
+    }
+
+    const dayMap = new Map<string, DailySalesPoint>();
+    for (const t of activeTxs) {
+      const key = formatDateKey(t.tanggal);
+      if (!key) continue;
+      const fin = computeTransaksiFinancials(t);
+      const existing = dayMap.get(key) ?? {
+        dateKey: key,
+        label: formatShortDateLabel(key),
+        omzet: 0,
+        laba: 0,
+        count: 0,
+      };
+      existing.omzet += fin.totalBayar;
+      existing.laba += fin.labaKotor;
+      existing.count += 1;
+      dayMap.set(key, existing);
+    }
+
+    // Fill continuous date range when bounded <= 45 days so the trend line is continuous
+    if (periodBounds.startMs && periodBounds.endMs) {
+      const spanDays = Math.ceil(
+        (periodBounds.endMs - periodBounds.startMs) / (24 * 60 * 60 * 1000)
+      );
+      if (spanDays >= 1 && spanDays <= 45) {
+        const cursor = new Date(periodBounds.startMs);
+        cursor.setHours(12, 0, 0, 0);
+        const endCursor = new Date(periodBounds.endMs);
+        endCursor.setHours(12, 0, 0, 0);
+
+        while (cursor.getTime() <= endCursor.getTime()) {
+          const key = toLocalDateInput(cursor);
+          if (!dayMap.has(key)) {
+            dayMap.set(key, {
+              dateKey: key,
+              label: formatShortDateLabel(key),
+              omzet: 0,
+              laba: 0,
+              count: 0,
+            });
+          }
+          cursor.setDate(cursor.getDate() + 1);
+        }
+      }
+    }
+
+    return Array.from(dayMap.values()).sort((a, b) => a.dateKey.localeCompare(b.dateKey));
+  }, [filteredTransaksi, periodBounds]);
+
+  // Tab 2: Product & Category Report
+  const { productRows, categoryRows } = useMemo(() => {
+    const prodMap = new Map<
+      string,
+      {
+        key: string;
+        nama: string;
+        kategori: string;
+        qty: number;
+        omzet: number;
+        hpp: number;
+        profit: number;
+      }
+    >();
+
+    for (const trx of filteredTransaksi) {
+      if (trx.is_void) continue;
+      const { items } = parseTransaksiItems(trx.items_json);
+      if (items.length === 0) continue;
+
+      const fin = computeTransaksiFinancials(trx);
+      const rawItemsOmzet = items.reduce((sum, it) => sum + Number(it.subtotal ?? 0), 0);
+
+      for (const item of items) {
+        const matchedMenu = menus.find(
+          (m) =>
+            (item.menu_id && m.id === item.menu_id) ||
+            (item.menu_local_id && m.local_id === item.menu_local_id) ||
+            m.nama.trim().toLowerCase() === item.nama.trim().toLowerCase()
+        );
+        const nama = (matchedMenu?.nama ?? item.nama ?? 'Menu').trim();
+        const kategori = (matchedMenu?.kategori || 'Umum').trim() || 'Umum';
+        const key = `${nama.toLowerCase()}::${kategori.toLowerCase()}`;
+        const qty = Math.max(0, Number(item.qty ?? 0));
+        const itemOmzet = Number(item.subtotal ?? item.harga * qty);
+
+        let itemHpp = 0;
+        if (item.hpp !== undefined && Number.isFinite(item.hpp)) {
+          itemHpp = Math.max(0, Number(item.hpp)) * qty;
+        } else if (matchedMenu && Number(matchedMenu.hpp ?? 0) > 0) {
+          itemHpp = Number(matchedMenu.hpp) * qty;
+        } else if (fin.totalHpp > 0 && rawItemsOmzet > 0) {
+          itemHpp = (fin.totalHpp * itemOmzet) / rawItemsOmzet;
+        }
+
+        const existing = prodMap.get(key) ?? {
+          key,
+          nama,
+          kategori,
+          qty: 0,
+          omzet: 0,
+          hpp: 0,
+          profit: 0,
+        };
+        existing.qty += qty;
+        existing.omzet += itemOmzet;
+        existing.hpp += itemHpp;
+        existing.profit += itemOmzet - itemHpp;
+        prodMap.set(key, existing);
+      }
+    }
+
+    const q = (productSearch || globalSearch).trim().toLowerCase();
+    const allProducts = Array.from(prodMap.values());
+    const filteredProducts = allProducts
+      .filter(
+        (p) =>
+          !q ||
+          p.nama.toLowerCase().includes(q) ||
+          p.kategori.toLowerCase().includes(q)
+      )
+      .sort((a, b) =>
+        productSortBy === 'qty'
+          ? b.qty - a.qty || b.omzet - a.omzet
+          : b.omzet - a.omzet || b.qty - a.qty
+      );
+
+    const catMap = new Map<
+      string,
+      { kategori: string; qty: number; omzet: number; hpp: number; profit: number }
+    >();
+    let totalAllCatOmzet = 0;
+    for (const p of allProducts) {
+      totalAllCatOmzet += p.omzet;
+      const existing = catMap.get(p.kategori) ?? {
+        kategori: p.kategori,
+        qty: 0,
+        omzet: 0,
+        hpp: 0,
+        profit: 0,
+      };
+      existing.qty += p.qty;
+      existing.omzet += p.omzet;
+      existing.hpp += p.hpp;
+      existing.profit += p.profit;
+      catMap.set(p.kategori, existing);
+    }
+
+    const categoryRows = Array.from(catMap.values())
+      .map((c) => ({
+        ...c,
+        pct: totalAllCatOmzet > 0 ? (c.omzet / totalAllCatOmzet) * 100 : 0,
+      }))
+      .sort((a, b) => b.omzet - a.omzet);
+
+    return { productRows: filteredProducts, categoryRows };
+  }, [filteredTransaksi, menus, productSearch, globalSearch, productSortBy]);
+
+  // Tab 4: Filtered Transaction Rows (global search applied)
+  const tableRows = useMemo(() => {
+    const q = globalSearch.trim().toLowerCase();
+    if (!q) return filteredTransaksi;
+    return filteredTransaksi.filter((t) => {
       const orderCandidates = [
         resolveOrderNumber(t),
         t.no_order,
@@ -441,42 +871,36 @@ export function DashboardPage({
         orderCandidates.some((val) => (val || '').toLowerCase().includes(q)) ||
         (t.nama_kasir || '').toLowerCase().includes(q) ||
         (t.nama_pelanggan || '').toLowerCase().includes(q) ||
+        (t.nomor_meja || '').toLowerCase().includes(q) ||
+        (t.meja || '').toLowerCase().includes(q) ||
         (t.metode_bayar || '').toLowerCase().includes(q)
       );
     });
-  }, [rangeFiltered, paymentFilter, searchQuery]);
+  }, [filteredTransaksi, globalSearch]);
 
-  const metrics = useMemo(() => {
-    let omzetBersih = 0;
-    let hpp = 0;
-    let activeCount = 0;
-    let voidCount = 0;
+  const filteredPengeluaran = useMemo(() => {
+    const q = globalSearch.trim().toLowerCase();
+    if (!q) return rangePengeluaran;
+    return rangePengeluaran.filter(
+      (p) =>
+        (p.keterangan || '').toLowerCase().includes(q) ||
+        getExpenseCategory(p).toLowerCase().includes(q) ||
+        getExpenseActor(p).toLowerCase().includes(q)
+    );
+  }, [rangePengeluaran, globalSearch]);
 
-    for (const t of rangeFiltered) {
-      if (t.is_void) {
-        voidCount += 1;
-        continue;
-      }
-      activeCount += 1;
-      omzetBersih += Number(t.total_bayar ?? 0);
-      hpp += Number(t.total_hpp ?? 0);
-    }
+  const filteredShifts = useMemo(() => {
+    const q = globalSearch.trim().toLowerCase();
+    if (!q) return rangeShifts;
+    return rangeShifts.filter(
+      (s) =>
+        getShiftCashierName(s, karyawan).toLowerCase().includes(q) ||
+        getShiftDeviceName(s).toLowerCase().includes(q) ||
+        (s.catatan || '').toLowerCase().includes(q)
+    );
+  }, [rangeShifts, globalSearch, karyawan]);
 
-    const totalPengeluaran = rangePengeluaran.reduce((acc, p) => acc + getExpenseAmount(p), 0);
-    const totalWaste = rangeWaste.reduce((acc, w) => acc + getWasteLoss(w), 0);
-    const labaBersih = omzetBersih - hpp - totalPengeluaran - totalWaste;
-
-    return {
-      omzetBersih,
-      hpp,
-      totalPengeluaran,
-      totalWaste,
-      labaBersih,
-      activeCount,
-      voidCount,
-    };
-  }, [rangeFiltered, rangePengeluaran, rangeWaste]);
-
+  // Live Active Shift & Open Bill Monitoring
   const activeShifts = useMemo(() => {
     return shiftKasir
       .filter(isShiftActive)
@@ -607,23 +1031,6 @@ export function DashboardPage({
     return [...bahanNeg, ...menuNeg];
   }, [bahanBaku, menus]);
 
-  const dailySeries = useMemo<DailySalesPoint[]>(() => {
-    const map = new Map<string, DailySalesPoint>();
-    for (const t of rangeFiltered) {
-      if (t.is_void) continue;
-      const key = formatDateKey(t.tanggal);
-      if (!key) continue;
-      const existing = map.get(key) ?? { dateKey: key, omzet: 0, laba: 0, count: 0 };
-      const bayar = Number(t.total_bayar ?? 0);
-      const hpp = Number(t.total_hpp ?? 0);
-      existing.omzet += bayar;
-      existing.laba += bayar - hpp;
-      existing.count += 1;
-      map.set(key, existing);
-    }
-    return Array.from(map.values()).sort((a, b) => a.dateKey.localeCompare(b.dateKey));
-  }, [rangeFiltered]);
-
   const rangeSlug =
     range === 'custom' ? `${customStart || 'awal'}-sd-${customEnd || 'akhir'}` : range;
 
@@ -634,46 +1041,42 @@ export function DashboardPage({
     }
 
     const headers = [
-      'Nomor Struk',
+      'No. Order',
       'Waktu',
-      'Kasir',
       'Pelanggan',
+      'Meja',
+      'Kasir',
       'Metode Bayar',
       'Subtotal',
       'Diskon',
       'Pajak',
       'Service',
       'Total Bayar',
-      'Total Modal',
+      'Total HPP',
       'Laba Kotor',
       'Status Void',
     ];
 
     const rows = tableRows.map((t) => {
-      const totalBayar = Number(t.total_bayar ?? 0);
-      const totalModal = Number(t.total_hpp ?? 0);
-      const diskon = Number(t.diskon ?? 0);
-      const pajak = Number(t.pajak ?? 0);
-      const service = Number(t.service ?? 0);
-      const subtotal = Number(t.subtotal ?? totalBayar + diskon - pajak - service);
-      const labaKotor = t.is_void ? 0 : totalBayar - totalModal;
+      const fin = computeTransaksiFinancials(t);
       const statusVoid = t.is_void
         ? `VOID${t.alasan_void ? ` (${t.alasan_void})` : ''}`
-        : 'AKTIF';
+        : 'SELESAI';
 
       return [
         resolveOrderNumber(t),
         formatDateTime(t.tanggal),
-        t.nama_kasir || '-',
         t.nama_pelanggan || '-',
+        t.nomor_meja || t.meja || '-',
+        t.nama_kasir || '-',
         t.metode_bayar || '-',
-        subtotal,
-        diskon,
-        pajak,
-        service,
-        totalBayar,
-        totalModal,
-        labaKotor,
+        fin.subtotal,
+        fin.diskon,
+        fin.pajak,
+        fin.service,
+        fin.totalBayar,
+        fin.totalHpp,
+        fin.labaKotor,
         statusVoid,
       ];
     });
@@ -683,13 +1086,41 @@ export function DashboardPage({
     onNotify('success', `Berhasil mengekspor ${tableRows.length} transaksi ke CSV.`);
   };
 
+  const handleExportProdukCsv = () => {
+    if (productRows.length === 0) {
+      onNotify('info', 'Tidak ada data penjualan produk untuk diekspor pada filter ini.');
+      return;
+    }
+    const headers = [
+      'Peringkat',
+      'Nama Menu',
+      'Kategori',
+      'Qty Terjual',
+      'Total Omzet (Rp)',
+      'Total HPP (Rp)',
+      'Estimasi Profit (Rp)',
+    ];
+    const rows = productRows.map((p, idx) => [
+      idx + 1,
+      p.nama,
+      p.kategori,
+      p.qty,
+      Math.round(p.omzet),
+      Math.round(p.hpp),
+      Math.round(p.profit),
+    ]);
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadCsv(`laporan-produk-qilo-${rangeSlug}-${stamp}.csv`, headers, rows);
+    onNotify('success', `Berhasil mengekspor ${productRows.length} menu ke CSV.`);
+  };
+
   const handleExportPengeluaranCsv = () => {
-    if (rangePengeluaran.length === 0) {
+    if (filteredPengeluaran.length === 0) {
       onNotify('info', 'Tidak ada pengeluaran kas untuk diekspor pada rentang ini.');
       return;
     }
-    const headers = ['Waktu', 'Kategori', 'Keterangan', 'Jumlah (Rp)', 'Oleh'];
-    const rows = rangePengeluaran.map((p) => [
+    const headers = ['Waktu', 'Kategori', 'Keterangan', 'Jumlah (Rp)', 'Kasir / Oleh'];
+    const rows = filteredPengeluaran.map((p) => [
       formatDateTime(getExpenseTime(p)),
       getExpenseCategory(p),
       p.keterangan || '-',
@@ -698,42 +1129,50 @@ export function DashboardPage({
     ]);
     const stamp = new Date().toISOString().slice(0, 10);
     downloadCsv(`pengeluaran-kas-qilo-${rangeSlug}-${stamp}.csv`, headers, rows);
-    onNotify('success', `Berhasil mengekspor ${rangePengeluaran.length} pengeluaran kas ke CSV.`);
+    onNotify('success', `Berhasil mengekspor ${filteredPengeluaran.length} pengeluaran kas ke CSV.`);
   };
 
   const handleExportShiftCsv = () => {
-    if (rangeShifts.length === 0) {
+    if (filteredShifts.length === 0) {
       onNotify('info', 'Tidak ada data shift kasir untuk diekspor pada rentang ini.');
       return;
     }
     const headers = [
+      'Tanggal',
       'Kasir',
       'Perangkat',
       'Status',
       'Waktu Buka',
       'Waktu Tutup',
       'Modal Awal (Rp)',
-      'Total Penjualan (Rp)',
+      'Penjualan Tunai (Rp)',
+      'Kas Akhir Sistem (Rp)',
+      'Kas Akhir Aktual (Rp)',
       'Selisih Kas (Rp)',
       'Catatan',
     ];
-    const rows = rangeShifts.map((s) => {
+    const rows = filteredShifts.map((s) => {
+      const cash = computeShiftCashSummary(s, pengeluaranKas, karyawan);
+      const openTime = getShiftOpenTime(s);
       const closeTime = getShiftCloseTime(s);
       return [
+        formatDateOnly(openTime),
         getShiftCashierName(s, karyawan),
         getShiftDeviceName(s) || '-',
-        isShiftActive(s) ? 'AKTIF' : 'OFFLINE',
-        formatDateTime(getShiftOpenTime(s)),
-        closeTime ? formatDateTime(closeTime) : '-',
-        Number(s.modal_awal ?? 0),
-        Number(s.total_penjualan ?? 0),
-        Number(s.selisih_kas ?? 0),
+        cash.active ? 'AKTIF' : 'SELESAI',
+        formatTimeOnly(openTime),
+        closeTime ? formatTimeOnly(closeTime) : '-',
+        cash.modalAwal,
+        cash.penjualanTunai,
+        cash.kasAkhirSistem,
+        cash.kasAkhirAktual !== null ? cash.kasAkhirAktual : '-',
+        cash.selisihKas !== null ? cash.selisihKas : '-',
         s.catatan || '-',
       ];
     });
     const stamp = new Date().toISOString().slice(0, 10);
     downloadCsv(`shift-kasir-qilo-${rangeSlug}-${stamp}.csv`, headers, rows);
-    onNotify('success', `Berhasil mengekspor ${rangeShifts.length} riwayat shift ke CSV.`);
+    onNotify('success', `Berhasil mengekspor ${filteredShifts.length} riwayat shift ke CSV.`);
   };
 
   const handleExportWasteCsv = () => {
@@ -753,6 +1192,28 @@ export function DashboardPage({
     const stamp = new Date().toISOString().slice(0, 10);
     downloadCsv(`waste-log-qilo-${rangeSlug}-${stamp}.csv`, headers, rows);
     onNotify('success', `Berhasil mengekspor ${rangeWaste.length} catatan waste ke CSV.`);
+  };
+
+  const handleHeaderExportCsv = () => {
+    if (subTab === 'produk') {
+      handleExportProdukCsv();
+      return;
+    }
+    if (subTab === 'operasional') {
+      if (filteredShifts.length > 0) {
+        handleExportShiftCsv();
+      } else {
+        handleExportPengeluaranCsv();
+      }
+      return;
+    }
+    handleExportTransaksiCsv();
+  };
+
+  const handlePrintReport = () => {
+    if (typeof window !== 'undefined' && typeof window.print === 'function') {
+      window.print();
+    }
   };
 
   const openWasteModal = () => {
@@ -957,6 +1418,11 @@ export function DashboardPage({
     return shiftKasir.find((s) => s.id === selectedShift.id) ?? selectedShift;
   }, [selectedShift, shiftKasir]);
 
+  const activeShiftCashSummary = useMemo(() => {
+    if (!activeShiftDetail) return null;
+    return computeShiftCashSummary(activeShiftDetail, pengeluaranKas, karyawan);
+  }, [activeShiftDetail, pengeluaranKas, karyawan]);
+
   const activeReceipt = useMemo(() => {
     if (!selectedReceipt) return null;
     return transaksi.find((t) => t.id === selectedReceipt.id) ?? selectedReceipt;
@@ -992,7 +1458,6 @@ export function DashboardPage({
       const strukLabel = resolveOrderNumber(activeReceipt);
       let restoredCount = 0;
 
-      // Track live running balances per entity during this void batch for accurate log_stok
       const bahanStockMap = new Map<string, number>();
       bahanBaku.forEach((b) => bahanStockMap.set(b.id, Number(b.stok ?? 0)));
       const menuStockMap = new Map<string, number>();
@@ -1095,7 +1560,6 @@ export function DashboardPage({
           }
         }
 
-        // Restore Add-on ingredient stock if present
         if (item.add_ons && item.add_ons.length > 0) {
           for (const ao of item.add_ons) {
             const matchedAo = addOns.find(
@@ -1180,26 +1644,43 @@ export function DashboardPage({
     return parseTransaksiItems(activeReceipt.items_json);
   }, [activeReceipt]);
 
+  const activeReceiptFin = useMemo(() => {
+    if (!activeReceipt) return null;
+    return computeTransaksiFinancials(activeReceipt);
+  }, [activeReceipt]);
+
   return (
     <div className="space-y-6">
-      {/* Page Header & Time Range Filter */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+      {/* Print-Only Report Header */}
+      <div className="hidden print-only border-b border-slate-300 pb-3 mb-4">
+        <h1 className="text-xl font-bold text-[#0F172A]">
+          {storeName ? `${storeName} — ` : ''}Laporan Keuangan &amp; Operasional
+        </h1>
+        <p className="text-xs text-[#475569] mt-1">
+          Periode: {periodBounds.label} · Metode Bayar:{' '}
+          {paymentFilter === 'ALL' ? 'Semua' : paymentFilter} · Dicetak:{' '}
+          {formatDateTime(Date.now())}
+        </p>
+      </div>
+
+      {/* Page Header & Action Controls */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-[#0F172A] tracking-tight">
             Dashboard &amp; Laporan Keuangan
           </h1>
           <p className="text-sm text-[#475569] mt-1">
-            Ringkasan omzet bersih, HPP, pengeluaran kas, waste, laba bersih, dan pesanan aktif dari cloud.
+            Ringkasan omzet, HPP, laba kotor, pengeluaran kas, performa menu, shift kasir, dan transaksi.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto no-print">
           {(onManualRefresh || onRefresh) && (
             <button
               type="button"
               onClick={() => (onManualRefresh ? onManualRefresh() : onRefresh?.())}
               disabled={syncing || loading}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
             >
               <RefreshCw className={`w-4 h-4 text-[#00A2E8] ${syncing ? 'animate-spin' : ''}`} />
               Refresh
@@ -1210,68 +1691,135 @@ export function DashboardPage({
             <button
               type="button"
               onClick={() => setExpenseOpen(true)}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0"
             >
               <PlusCircle className="w-4 h-4 text-[#00A2E8]" />
-              Catat Pengeluaran Kas
+              Catat Pengeluaran
             </button>
           )}
 
-          <div className="relative">
-            <Calendar className="w-4 h-4 text-[#00A2E8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <select
-              value={range}
-              onChange={(e) => setRange(e.target.value as TimeRange)}
-              aria-label="Filter rentang waktu"
-              className="pl-9 pr-8 py-2 text-xs sm:text-sm font-medium bg-white border border-[#DCE7F0] rounded-xl text-[#0F172A] focus:outline-none focus:border-[#00A2E8] cursor-pointer"
-            >
-              {TIME_RANGES.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.label}
-                </option>
-              ))}
-            </select>
-          </div>
+          <button
+            type="button"
+            onClick={handleHeaderExportCsv}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-4 h-4 text-[#00A2E8]" />
+            Ekspor CSV
+          </button>
 
-          {range === 'custom' && (
-            <div className="flex flex-wrap items-center gap-2 bg-white border border-[#DCE7F0] rounded-xl px-3 py-1.5">
-              <div className="flex items-center gap-1.5">
-                <label htmlFor="filter-start-date" className="text-xs text-[#64748B] font-medium">
-                  Dari
-                </label>
-                <input
-                  id="filter-start-date"
-                  type="date"
-                  value={customStart}
-                  max={customEnd || undefined}
-                  onChange={(e) => setCustomStart(e.target.value)}
-                  className="px-2 py-1 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg text-[#0F172A] font-mono focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                />
-              </div>
-              <span className="text-xs text-[#94A3B8]">-</span>
-              <div className="flex items-center gap-1.5">
-                <label htmlFor="filter-end-date" className="text-xs text-[#64748B] font-medium">
-                  Sampai
-                </label>
-                <input
-                  id="filter-end-date"
-                  type="date"
-                  value={customEnd}
-                  min={customStart || undefined}
-                  onChange={(e) => setCustomEnd(e.target.value)}
-                  className="px-2 py-1 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg text-[#0F172A] font-mono focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                />
-              </div>
-            </div>
-          )}
+          <button
+            type="button"
+            onClick={handlePrintReport}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors whitespace-nowrap shrink-0"
+          >
+            <Printer className="w-4 h-4" />
+            Cetak Laporan
+          </button>
         </div>
       </div>
+
+      {/* Global Period, Payment Method & Search Filter Bar */}
+      <section className="bg-white border border-[#DCE7F0] rounded-2xl p-4 space-y-3 no-print">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#475569] mr-1">
+            <Calendar className="w-3.5 h-3.5 text-[#00A2E8]" />
+            Periode:
+          </span>
+          {TIME_RANGES.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setRange(item.id)}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                range === item.id
+                  ? 'bg-[#00A2E8] text-white'
+                  : 'bg-[#F4F8FB] text-[#475569] hover:text-[#0F172A] border border-[#E6EEF5]'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        {range === 'custom' && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <div className="flex items-center gap-1.5">
+              <label htmlFor="filter-start-date" className="text-xs text-[#64748B] font-medium">
+                Dari Tanggal
+              </label>
+              <input
+                id="filter-start-date"
+                type="date"
+                value={customStart}
+                max={customEnd || undefined}
+                onChange={(e) => setCustomStart(e.target.value)}
+                className="px-2.5 py-1.5 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg text-[#0F172A] font-mono focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+              />
+            </div>
+            <span className="text-xs text-[#94A3B8]">–</span>
+            <div className="flex items-center gap-1.5">
+              <label htmlFor="filter-end-date" className="text-xs text-[#64748B] font-medium">
+                Sampai Tanggal
+              </label>
+              <input
+                id="filter-end-date"
+                type="date"
+                value={customEnd}
+                min={customStart || undefined}
+                onChange={(e) => setCustomEnd(e.target.value)}
+                className="px-2.5 py-1.5 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg text-[#0F172A] font-mono focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+              />
+            </div>
+          </div>
+        )}
+
+        <div className="pt-2 border-t border-[#E6EEF5] flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-semibold text-[#475569] mr-1">Metode Bayar:</span>
+            {PAYMENT_FILTERS.map((pf) => (
+              <button
+                key={pf.id}
+                type="button"
+                onClick={() => setPaymentFilter(pf.id)}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                  paymentFilter === pf.id
+                    ? 'bg-[#0F172A] text-white'
+                    : 'bg-[#F4F8FB] text-[#475569] hover:text-[#0F172A] border border-[#E6EEF5]'
+                }`}
+              >
+                {pf.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative w-full md:w-72">
+            <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={globalSearch}
+              onChange={(e) => setGlobalSearch(e.target.value)}
+              placeholder="Cari no. order, kasir, menu, keterangan..."
+              className="w-full pl-9 pr-8 py-1.5 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+            />
+            {globalSearch && (
+              <button
+                type="button"
+                onClick={() => setGlobalSearch('')}
+                aria-label="Hapus pencarian"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#0F172A]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
 
       {/* Negative Stock Offline Warning Card */}
       {negativeStockItems.length > 0 && (
         <div
           role="alert"
-          className="bg-red-50 border border-red-300 rounded-2xl p-4 sm:p-5 text-red-900 space-y-2"
+          className="bg-red-50 border border-red-300 rounded-2xl p-4 sm:p-5 text-red-900 space-y-2 no-print"
         >
           <div className="flex items-center gap-2 text-sm font-bold text-red-800">
             <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
@@ -1288,29 +1836,31 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* 4 KPI Metric Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+      {/* 6 Financial KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
         <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#475569]">Omzet Bersih (Non-Void)</span>
+            <span className="text-xs font-medium text-[#475569]">Total Omzet (Pendapatan Kotor)</span>
             <Wallet className="w-4 h-4 text-[#00A2E8]" />
           </div>
           {loading ? (
             <div className="h-8 w-36 bg-[#E4EDF5] rounded mt-3 animate-pulse" />
           ) : (
             <p className="mt-2.5 text-2xl font-bold text-[#0F172A] font-mono tabular-nums tracking-tight">
-              {formatRupiah(metrics.omzetBersih)}
+              {formatRupiah(metrics.omzet)}
             </p>
           )}
           <p className="mt-1.5 text-xs text-[#64748B]">
-            {metrics.activeCount} transaksi aktif
-            {metrics.voidCount > 0 ? ` · ${metrics.voidCount} void` : ''}
+            {metrics.diskon > 0 ? `Diskon ${formatRupiah(metrics.diskon)}` : 'Transaksi selesai'}
+            {metrics.pajak + metrics.service > 0
+              ? ` · Pajak & Service ${formatRupiah(metrics.pajak + metrics.service)}`
+              : ''}
           </p>
         </div>
 
         <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#475569]">Total Modal (HPP)</span>
+            <span className="text-xs font-medium text-[#475569]">Total HPP / Modal Bahan</span>
             <Layers className="w-4 h-4 text-[#64748B]" />
           </div>
           {loading ? (
@@ -1321,31 +1871,57 @@ export function DashboardPage({
             </p>
           )}
           <p className="mt-1.5 text-xs text-[#64748B]">
-            Laba kotor: {formatRupiah(metrics.omzetBersih - metrics.hpp)}
+            {metrics.omzet > 0
+              ? `Rasio modal ${((metrics.hpp / metrics.omzet) * 100).toFixed(1)}% dari omzet`
+              : 'Akumulasi modal bahan terjual'}
           </p>
         </div>
 
         <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#475569]">Pengeluaran Kas &amp; Waste</span>
+            <span className="text-xs font-medium text-[#475569]">Laba Kotor</span>
+            <TrendingUp className="w-4 h-4 text-emerald-600" />
+          </div>
+          {loading ? (
+            <div className="h-8 w-36 bg-[#E4EDF5] rounded mt-3 animate-pulse" />
+          ) : (
+            <p
+              className={`mt-2.5 text-2xl font-bold font-mono tabular-nums tracking-tight ${
+                metrics.labaKotor >= 0 ? 'text-emerald-700' : 'text-red-600'
+              }`}
+            >
+              {formatRupiah(metrics.labaKotor)}
+            </p>
+          )}
+          <p className="mt-1.5 text-xs text-[#64748B]">
+            {metrics.omzet > 0
+              ? `Margin kotor ${((metrics.labaKotor / metrics.omzet) * 100).toFixed(1)}%`
+              : 'Total Omzet - Total HPP'}
+          </p>
+        </div>
+
+        <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[#475569]">Total Pengeluaran Kas</span>
             <ReceiptText className="w-4 h-4 text-amber-600" />
           </div>
           {loading ? (
             <div className="h-8 w-36 bg-[#E4EDF5] rounded mt-3 animate-pulse" />
           ) : (
             <p className="mt-2.5 text-2xl font-bold text-[#0F172A] font-mono tabular-nums tracking-tight">
-              {formatRupiah(metrics.totalPengeluaran + metrics.totalWaste)}
+              {formatRupiah(metrics.totalPengeluaran)}
             </p>
           )}
           <p className="mt-1.5 text-xs text-[#64748B]">
-            Kas: {formatRupiah(metrics.totalPengeluaran)} · Waste: {formatRupiah(metrics.totalWaste)}
+            {rangePengeluaran.length} catatan kas keluar
+            {metrics.totalWaste > 0 ? ` · Waste ${formatRupiah(metrics.totalWaste)}` : ''}
           </p>
         </div>
 
         <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-[#475569]">Laba Bersih</span>
-            <TrendingUp className="w-4 h-4 text-emerald-600" />
+            <Wallet className="w-4 h-4 text-[#0077AD]" />
           </div>
           {loading ? (
             <div className="h-8 w-36 bg-[#E4EDF5] rounded mt-3 animate-pulse" />
@@ -1359,15 +1935,38 @@ export function DashboardPage({
             </p>
           )}
           <p className="mt-1.5 text-xs text-[#64748B]">
-            {metrics.omzetBersih > 0
-              ? `Margin bersih ${((metrics.labaBersih / metrics.omzetBersih) * 100).toFixed(1)}%`
-              : 'Omzet - HPP - Kas - Waste'}
+            {metrics.omzet > 0
+              ? `Margin bersih ${((metrics.labaBersih / metrics.omzet) * 100).toFixed(1)}% (Laba Kotor - Pengeluaran)`
+              : 'Laba Kotor - Pengeluaran Kas'}
+          </p>
+        </div>
+
+        <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[#475569]">Total Transaksi &amp; Rata-rata Order</span>
+            <ShoppingBag className="w-4 h-4 text-[#00A2E8]" />
+          </div>
+          {loading ? (
+            <div className="h-8 w-36 bg-[#E4EDF5] rounded mt-3 animate-pulse" />
+          ) : (
+            <div className="mt-2.5 flex items-baseline justify-between gap-2 flex-wrap">
+              <p className="text-2xl font-bold text-[#0F172A] font-mono tabular-nums tracking-tight">
+                {formatNumber(metrics.activeCount)} <span className="text-sm font-sans font-semibold text-[#475569]">trx</span>
+              </p>
+              <span className="text-xs font-mono font-semibold text-[#0077AD]">
+                AOV {formatRupiah(metrics.aov)}
+              </span>
+            </div>
+          )}
+          <p className="mt-1.5 text-xs text-[#64748B]">
+            Rata-rata nilai per order: {formatRupiah(metrics.aov)}
+            {metrics.voidCount > 0 ? ` · ${metrics.voidCount} void` : ''}
           </p>
         </div>
       </div>
 
       {/* Multi-Device Active Shifts & Detailed Hold Orders Monitoring */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 no-print">
         <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5 flex flex-col">
           <div className="flex items-center justify-between gap-3 mb-3">
             <div className="flex items-center gap-2">
@@ -1639,106 +2238,301 @@ export function DashboardPage({
         </div>
       </div>
 
-      {/* Daily Sales Chart */}
-      <section className="bg-white border border-[#DCE7F0] rounded-2xl p-5 sm:p-6">
-        <div className="mb-4">
-          <h2 className="text-base font-semibold text-[#0F172A]">Grafik Penjualan Harian</h2>
-          <p className="text-xs text-[#475569] mt-0.5">
-            Perbandingan total omzet dan laba kotor transaksi aktif per tanggal
-          </p>
-        </div>
-        <SalesChart data={dailySeries} loading={loading} />
-      </section>
-
-      {/* Tabbed Operational Tables: Transaksi | Pengeluaran Kas | Shift Kasir */}
+      {/* 4 Structured Report Sub-Tabs */}
       <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
-        <div className="px-5 pt-4 border-b border-[#E6EEF5] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-1 overflow-x-auto">
-            <button
-              type="button"
-              onClick={() => setSubTab('transaksi')}
-              className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
-                subTab === 'transaksi'
-                  ? 'border-[#00A2E8] text-[#0077AD]'
-                  : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
-              }`}
-            >
-              Riwayat Transaksi ({rangeFiltered.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('pengeluaran')}
-              className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
-                subTab === 'pengeluaran'
-                  ? 'border-[#00A2E8] text-[#0077AD]'
-                  : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
-              }`}
-            >
-              Pengeluaran Kas ({rangePengeluaran.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('waste')}
-              className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
-                subTab === 'waste'
-                  ? 'border-[#00A2E8] text-[#0077AD]'
-                  : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
-              }`}
-            >
-              Waste Log ({rangeWaste.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('shift')}
-              className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
-                subTab === 'shift'
-                  ? 'border-[#00A2E8] text-[#0077AD]'
-                  : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
-              }`}
-            >
-              Shift Kasir ({rangeShifts.length})
-            </button>
-          </div>
+        <div className="px-4 sm:px-5 pt-3 border-b border-[#E6EEF5] flex items-center gap-1 overflow-x-auto no-print">
+          <button
+            type="button"
+            onClick={() => setSubTab('ringkasan')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
+              subTab === 'ringkasan'
+                ? 'border-[#00A2E8] text-[#0077AD]'
+                : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+            }`}
+          >
+            <TrendingUp className="w-4 h-4" />
+            Ringkasan &amp; Grafik Tren
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('produk')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
+              subTab === 'produk'
+                ? 'border-[#00A2E8] text-[#0077AD]'
+                : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+            }`}
+          >
+            <Package className="w-4 h-4" />
+            Produk &amp; Kategori ({productRows.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('operasional')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
+              subTab === 'operasional'
+                ? 'border-[#00A2E8] text-[#0077AD]'
+                : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+            }`}
+          >
+            <UserCheck className="w-4 h-4" />
+            Shift Kasir &amp; Pengeluaran ({filteredShifts.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('transaksi')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
+              subTab === 'transaksi'
+                ? 'border-[#00A2E8] text-[#0077AD]'
+                : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+            }`}
+          >
+            <Receipt className="w-4 h-4" />
+            Riwayat Transaksi Detail ({tableRows.length})
+          </button>
         </div>
 
-        {/* SUB-TAB 1: TRANSAKSI */}
-        {subTab === 'transaksi' && (
-          <>
-            <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-              <p className="text-xs text-[#475569]">
-                Menampilkan {tableRows.length} dari {rangeFiltered.length} transaksi pada rentang terpilih
-              </p>
+        {/* TAB 1: RINGKASAN & GRAFIK TREN */}
+        {subTab === 'ringkasan' && (
+          <div className="p-5 sm:p-6 space-y-6">
+            <div>
+              <div className="mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold text-[#0F172A]">
+                    Grafik Tren Omzet &amp; Laba Kotor
+                  </h2>
+                  <p className="text-xs text-[#475569] mt-0.5">
+                    {periodBounds.isSingleDay
+                      ? 'Pengelompokan per jam untuk periode satu hari'
+                      : 'Pengelompokan per tanggal untuk periode multi-hari'}
+                    {' · '}
+                    {periodBounds.label}
+                  </p>
+                </div>
+              </div>
+              <SalesChart
+                data={chartSeries}
+                granularity={periodBounds.isSingleDay ? 'hour' : 'day'}
+                loading={loading}
+              />
+            </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
-                <div className="relative flex-1 sm:flex-initial min-w-[210px]">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-5 border-t border-[#E6EEF5]">
+              {/* Payment Method Summary */}
+              <div className="lg:col-span-7 bg-[#F4F8FB] border border-[#DCE7F0] rounded-2xl p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#0F172A]">
+                      Ringkasan Metode Pembayaran
+                    </h3>
+                    <p className="text-xs text-[#64748B] mt-0.5">
+                      Distribusi transaksi selesai berdasarkan kanal pembayaran
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono font-semibold text-[#0077AD]">
+                    {metrics.activeCount} trx
+                  </span>
+                </div>
+
+                <div className="space-y-3.5">
+                  {paymentSummary.map((row) => {
+                    const icon =
+                      row.method === 'Tunai' ? (
+                        <Banknote className="w-4 h-4 text-emerald-600" />
+                      ) : row.method === 'QRIS' ? (
+                        <QrCode className="w-4 h-4 text-[#00A2E8]" />
+                      ) : row.method === 'Transfer' ? (
+                        <CreditCard className="w-4 h-4 text-indigo-600" />
+                      ) : (
+                        <Wallet className="w-4 h-4 text-[#64748B]" />
+                      );
+                    const barColor =
+                      row.method === 'Tunai'
+                        ? 'bg-emerald-500'
+                        : row.method === 'QRIS'
+                          ? 'bg-[#00A2E8]'
+                          : row.method === 'Transfer'
+                            ? 'bg-indigo-500'
+                            : 'bg-slate-400';
+
+                    return (
+                      <div
+                        key={row.method}
+                        className="bg-white border border-[#E6EEF5] rounded-xl p-3.5 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 h-8 rounded-lg bg-[#F4F8FB] border border-[#E6EEF5] flex items-center justify-center shrink-0">
+                              {icon}
+                            </div>
+                            <div className="min-w-0">
+                              <span className="text-sm font-semibold text-[#0F172A] block">
+                                {row.method}
+                              </span>
+                              <span className="text-xs text-[#64748B]">
+                                {formatNumber(row.count)} transaksi
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="text-right shrink-0">
+                            <span className="text-sm font-mono tabular-nums font-bold text-[#0F172A] block">
+                              {formatRupiah(row.total)}
+                            </span>
+                            <span className="text-xs font-mono text-[#0077AD] font-semibold">
+                              {row.pct.toFixed(1)}%
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="h-2 w-full bg-[#EDF4FA] rounded-full overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                            style={{ width: `${Math.min(100, Math.max(row.pct > 0 ? 2 : 0, row.pct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Financial Statement Summary */}
+              <div className="lg:col-span-5 bg-[#F4F8FB] border border-[#DCE7F0] rounded-2xl p-5 flex flex-col justify-between space-y-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-[#0F172A]">
+                    Rekap Laba Rugi Periode
+                  </h3>
+                  <p className="text-xs text-[#64748B] mt-0.5">
+                    Perhitungan otomatis sesuai transaksi selesai &amp; pengeluaran kas
+                  </p>
+                </div>
+
+                <div className="bg-white border border-[#E6EEF5] rounded-xl p-4 space-y-2.5 text-sm">
+                  <div className="flex items-center justify-between text-[#475569]">
+                    <span>Subtotal Penjualan</span>
+                    <span className="font-mono tabular-nums font-medium text-[#0F172A]">
+                      {formatRupiah(metrics.subtotal)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[#475569]">
+                    <span>Total Diskon</span>
+                    <span className="font-mono tabular-nums text-red-600">
+                      -{formatRupiah(metrics.diskon)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[#475569]">
+                    <span>Pajak &amp; Service Charge</span>
+                    <span className="font-mono tabular-nums text-[#0F172A]">
+                      +{formatRupiah(metrics.pajak + metrics.service)}
+                    </span>
+                  </div>
+                  <div className="pt-2 border-t border-[#E6EEF5] flex items-center justify-between font-semibold text-[#0F172A]">
+                    <span>Total Omzet</span>
+                    <span className="font-mono tabular-nums">
+                      {formatRupiah(metrics.omzet)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[#475569]">
+                    <span>Total HPP / Modal</span>
+                    <span className="font-mono tabular-nums text-red-600">
+                      -{formatRupiah(metrics.hpp)}
+                    </span>
+                  </div>
+                  <div className="pt-2 border-t border-[#E6EEF5] flex items-center justify-between font-semibold text-emerald-700">
+                    <span>Laba Kotor</span>
+                    <span className="font-mono tabular-nums">
+                      {formatRupiah(metrics.labaKotor)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[#475569]">
+                    <span>Pengeluaran Kas</span>
+                    <span className="font-mono tabular-nums text-red-600">
+                      -{formatRupiah(metrics.totalPengeluaran)}
+                    </span>
+                  </div>
+                  <div className="pt-2.5 border-t border-dashed border-[#CBD9E6] flex items-center justify-between text-base font-bold">
+                    <span className="text-[#0F172A]">Laba Bersih</span>
+                    <span
+                      className={`font-mono tabular-nums ${
+                        metrics.labaBersih >= 0 ? 'text-[#0077AD]' : 'text-red-600'
+                      }`}
+                    >
+                      {formatRupiah(metrics.labaBersih)}
+                    </span>
+                  </div>
+                  {metrics.totalWaste > 0 && (
+                    <div className="pt-2 border-t border-[#E6EEF5] flex items-center justify-between text-xs text-amber-700">
+                      <span>Catatan Waste / Barang Rusak</span>
+                      <span className="font-mono tabular-nums font-semibold">
+                        {formatRupiah(metrics.totalWaste)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: LAPORAN PRODUK & KATEGORI */}
+        {subTab === 'produk' && (
+          <div className="p-5 sm:p-6 space-y-6">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-[#0F172A]">
+                  Peringkat Menu Terlaris &amp; Performa Kategori
+                </h2>
+                <p className="text-xs text-[#475569] mt-0.5">
+                  Analisis penjualan item dan kontribusi kategori pada periode {periodBounds.label}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 no-print">
+                <div className="relative flex-1 sm:flex-initial min-w-[200px]">
                   <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Cari no. order / struk, kasir, pelanggan..."
-                    className="w-full pl-9 pr-3 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                    value={productSearch}
+                    onChange={(e) => setProductSearch(e.target.value)}
+                    placeholder="Cari nama menu atau kategori..."
+                    className="w-full pl-9 pr-3 py-1.5 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                   />
                 </div>
 
-                <select
-                  value={paymentFilter}
-                  onChange={(e) => setPaymentFilter(e.target.value)}
-                  aria-label="Filter metode bayar"
-                  className="px-3 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                >
-                  <option value="ALL">Semua Metode</option>
-                  {paymentMethods.map((method) => (
-                    <option key={method} value={method}>
-                      {method}
-                    </option>
-                  ))}
-                </select>
+                <div className="inline-flex items-center rounded-xl bg-[#F4F8FB] border border-[#CBD9E6] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setProductSortBy('qty')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg transition-colors ${
+                      productSortBy === 'qty'
+                        ? 'bg-white text-[#0077AD] shadow-xs'
+                        : 'text-[#64748B] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    <ArrowDownUp className="w-3 h-3" />
+                    Qty Terjual
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProductSortBy('omzet')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg transition-colors ${
+                      productSortBy === 'omzet'
+                        ? 'bg-white text-[#0077AD] shadow-xs'
+                        : 'text-[#64748B] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    <ArrowDownUp className="w-3 h-3" />
+                    Omzet Tertinggi
+                  </button>
+                </div>
 
                 <button
                   type="button"
-                  onClick={handleExportTransaksiCsv}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0"
+                  onClick={handleExportProdukCsv}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap"
                 >
                   <Download className="w-4 h-4" />
                   Ekspor CSV
@@ -1746,35 +2540,517 @@ export function DashboardPage({
               </div>
             </div>
 
+            {/* Category Summary */}
+            <div className="bg-[#F4F8FB] border border-[#DCE7F0] rounded-2xl p-4 sm:p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <PieChart className="w-4 h-4 text-[#00A2E8]" />
+                  <h3 className="text-sm font-semibold text-[#0F172A]">
+                    Penjualan per Kategori ({categoryRows.length})
+                  </h3>
+                </div>
+              </div>
+
+              {categoryRows.length === 0 ? (
+                <p className="text-xs text-[#64748B] py-2">
+                  Belum ada penjualan kategori pada periode ini.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {categoryRows.map((cat) => (
+                    <div
+                      key={cat.kategori}
+                      className="bg-white border border-[#E6EEF5] rounded-xl p-3.5 space-y-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-sm font-semibold text-[#0F172A] block truncate">
+                            {cat.kategori}
+                          </span>
+                          <span className="text-xs text-[#64748B]">
+                            {formatNumber(cat.qty)} porsi terjual
+                          </span>
+                        </div>
+                        <span className="px-2 py-0.5 text-xs font-mono font-bold bg-[#E8F7FE] text-[#0077AD] rounded-md shrink-0">
+                          {cat.pct.toFixed(1)}%
+                        </span>
+                      </div>
+
+                      <div className="h-1.5 w-full bg-[#EDF4FA] rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-[#00A2E8] rounded-full"
+                          style={{ width: `${Math.min(100, Math.max(cat.pct > 0 ? 3 : 0, cat.pct))}%` }}
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between text-xs pt-0.5">
+                        <span className="font-mono font-semibold text-[#0F172A]">
+                          {formatRupiah(cat.omzet)}
+                        </span>
+                        <span className="font-mono text-emerald-700 font-medium">
+                          Profit {formatRupiah(cat.profit)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Best-Selling Menu Table */}
+            <div className="border border-[#E6EEF5] rounded-2xl overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/80 text-xs font-semibold text-[#475569]">
+                      <th className="py-3 px-4 w-16 text-center whitespace-nowrap">Peringkat</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Nama Menu</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Kategori</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Qty Terjual</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Total Omzet</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Total HPP</th>
+                      <th className="py-3 px-5 text-right whitespace-nowrap">Estimasi Profit</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                    {loading ? (
+                      Array.from({ length: 4 }).map((_, i) => (
+                        <tr key={i} className="animate-pulse">
+                          <td className="py-3.5 px-4"><div className="h-4 w-8 bg-[#E4EDF5] rounded mx-auto" /></td>
+                          <td className="py-3.5 px-4"><div className="h-4 w-36 bg-[#E4EDF5] rounded" /></td>
+                          <td className="py-3.5 px-4"><div className="h-4 w-20 bg-[#E4EDF5] rounded" /></td>
+                          <td className="py-3.5 px-4"><div className="h-4 w-12 bg-[#E4EDF5] rounded ml-auto" /></td>
+                          <td className="py-3.5 px-4"><div className="h-4 w-24 bg-[#E4EDF5] rounded ml-auto" /></td>
+                          <td className="py-3.5 px-4"><div className="h-4 w-20 bg-[#E4EDF5] rounded ml-auto" /></td>
+                          <td className="py-3.5 px-5"><div className="h-4 w-24 bg-[#E4EDF5] rounded ml-auto" /></td>
+                        </tr>
+                      ))
+                    ) : productRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-12 px-6 text-center text-xs text-[#64748B]">
+                          Belum ada item menu terjual pada filter periode ini.
+                        </td>
+                      </tr>
+                    ) : (
+                      productRows.map((p, idx) => (
+                        <tr key={p.key} className="hover:bg-[#F4F8FB] transition-colors">
+                          <td className="py-3 px-4 text-center whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center justify-center w-7 h-7 rounded-lg text-xs font-mono font-bold ${
+                                idx === 0
+                                  ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                  : idx === 1
+                                    ? 'bg-slate-200 text-slate-800 border border-slate-300'
+                                    : idx === 2
+                                      ? 'bg-orange-100 text-orange-800 border border-orange-200'
+                                      : 'bg-[#F4F8FB] text-[#64748B]'
+                              }`}
+                            >
+                              #{idx + 1}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 font-semibold text-[#0F172A]">
+                            {p.nama}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <span className="px-2 py-0.5 text-xs font-medium bg-[#F4F8FB] border border-[#DCE7F0] text-[#475569] rounded-md">
+                              {p.kategori}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-[#0077AD] whitespace-nowrap">
+                            {formatNumber(p.qty)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-[#0F172A] whitespace-nowrap">
+                            {formatRupiah(p.omzet)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums text-[#475569] whitespace-nowrap">
+                            {formatRupiah(p.hpp)}
+                          </td>
+                          <td
+                            className={`py-3 px-5 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
+                              p.profit >= 0 ? 'text-emerald-700' : 'text-red-600'
+                            }`}
+                          >
+                            {formatRupiah(p.profit)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: SHIFT KASIR, PENGELUARAN KAS & WASTE LOG */}
+        {subTab === 'operasional' && (
+          <div className="divide-y divide-[#E6EEF5]">
+            {/* Section A: Riwayat Shift Kasir */}
+            <div>
+              <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="text-base font-semibold text-[#0F172A]">
+                    Riwayat Shift Kasir ({filteredShifts.length})
+                  </h2>
+                  {totalActiveCashierCount > 0 && (
+                    <span className="px-2 py-0.5 text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-md">
+                      {totalActiveCashierCount} kasir sedang aktif
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExportShiftCsv}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap self-start sm:self-auto no-print"
+                >
+                  <Download className="w-4 h-4" />
+                  Ekspor CSV Shift
+                </button>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
+                      <th className="py-3 px-5 whitespace-nowrap">Tanggal</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Kasir</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Waktu Buka – Tutup</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Modal Awal</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Penjualan Tunai</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Kas Sistem vs Aktual</th>
+                      <th className="py-3 px-5 text-right whitespace-nowrap">Selisih Kas</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                    {filteredShifts.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-10 px-6 text-center text-xs text-[#64748B]">
+                          Belum ada data shift kasir pada rentang waktu ini.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredShifts.map((s) => {
+                        const cash = computeShiftCashSummary(s, pengeluaranKas, karyawan);
+                        const openTime = getShiftOpenTime(s);
+                        const closeTime = getShiftCloseTime(s);
+                        const deviceName = getShiftDeviceName(s);
+                        const selisihVal = cash.selisihKas;
+                        const isMinus = selisihVal !== null && selisihVal < 0;
+                        const isPositiveOrExact = selisihVal !== null && selisihVal >= 0;
+
+                        return (
+                          <tr
+                            key={s.id}
+                            onClick={() => setSelectedShift(s)}
+                            className="hover:bg-[#F4F8FB] transition-colors cursor-pointer"
+                          >
+                            <td className="py-3 px-5 text-xs font-mono text-[#0F172A] whitespace-nowrap">
+                              <span className="font-semibold block">{formatDateOnly(openTime)}</span>
+                              <span
+                                className={`inline-block mt-1 px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded border ${
+                                  cash.active
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-slate-100 text-slate-600 border-slate-200'
+                                }`}
+                              >
+                                {cash.active ? 'AKTIF' : 'SELESAI'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              <span className="font-semibold text-[#0F172A] block">
+                                {getShiftCashierName(s, karyawan)}
+                              </span>
+                              {deviceName && (
+                                <span className="text-[11px] text-[#64748B] block">
+                                  {deviceName}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-xs font-mono text-[#475569] whitespace-nowrap">
+                              {formatTimeOnly(openTime)} – {closeTime ? formatTimeOnly(closeTime) : 'Sekarang'}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-[#0F172A] whitespace-nowrap">
+                              {formatRupiah(cash.modalAwal)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-[#0077AD] font-semibold whitespace-nowrap">
+                              {formatRupiah(cash.penjualanTunai)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-xs whitespace-nowrap">
+                              <span className="text-[#475569] block">
+                                Sistem: {formatRupiah(cash.kasAkhirSistem)}
+                              </span>
+                              <span className="font-semibold text-[#0F172A] block">
+                                Aktual:{' '}
+                                {cash.kasAkhirAktual !== null
+                                  ? formatRupiah(cash.kasAkhirAktual)
+                                  : 'Berjalan'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-5 text-right font-mono tabular-nums font-semibold whitespace-nowrap">
+                              {selisihVal === null ? (
+                                <span className="text-xs text-[#64748B]">-</span>
+                              ) : (
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs border ${
+                                    isMinus
+                                      ? 'bg-red-50 text-red-700 border-red-200'
+                                      : isPositiveOrExact
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : 'bg-slate-50 text-[#475569] border-slate-200'
+                                  }`}
+                                >
+                                  {selisihVal === 0
+                                    ? 'Rp 0 (Pas)'
+                                    : `${selisihVal > 0 ? '+' : ''}${formatRupiah(selisihVal)}`}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Section B: Rincian Pengeluaran Kas */}
+            <div>
+              <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-[#0F172A]">
+                    Rincian Pengeluaran Kas ({filteredPengeluaran.length})
+                  </h2>
+                  <p className="text-xs text-[#475569] mt-0.5">
+                    Total pengeluaran kas periode terpilih:{' '}
+                    <span className="font-mono font-bold text-[#0F172A]">
+                      {formatRupiah(metrics.totalPengeluaran)}
+                    </span>
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 no-print">
+                  <button
+                    type="button"
+                    onClick={handleExportPengeluaranCsv}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap"
+                  >
+                    <Download className="w-4 h-4" />
+                    Ekspor CSV
+                  </button>
+                  {userId && (
+                    <button
+                      type="button"
+                      onClick={() => setExpenseOpen(true)}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors whitespace-nowrap"
+                    >
+                      <PlusCircle className="w-4 h-4" />
+                      Tambah Pengeluaran
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
+                      <th className="py-3 px-5 whitespace-nowrap">Waktu</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Kategori</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Keterangan</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Kasir</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Nominal</th>
+                      <th className="py-3 px-5 text-right whitespace-nowrap no-print">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                    {filteredPengeluaran.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-10 px-6 text-center text-xs text-[#64748B]">
+                          Belum ada pengeluaran kas tercatat pada rentang waktu ini.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredPengeluaran.map((exp) => (
+                        <tr key={exp.id} className="hover:bg-[#F4F8FB] transition-colors">
+                          <td className="py-3 px-5 text-xs font-mono text-[#475569] whitespace-nowrap">
+                            {formatDateTime(getExpenseTime(exp))}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <span className="px-2 py-0.5 text-xs font-semibold bg-[#F4F8FB] border border-[#DCE7F0] text-[#0077AD] rounded-md">
+                              {getExpenseCategory(exp)}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-[#0F172A] font-medium">
+                            {exp.keterangan}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-[#475569] whitespace-nowrap">
+                            {getExpenseActor(exp)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-red-700 whitespace-nowrap">
+                            {formatRupiah(getExpenseAmount(exp))}
+                          </td>
+                          <td className="py-3 px-5 text-right whitespace-nowrap no-print">
+                            <button
+                              type="button"
+                              onClick={() => setDeleteExpenseTarget(exp)}
+                              aria-label={`Hapus pengeluaran ${exp.keterangan}`}
+                              className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Section C: Waste Log */}
+            <div>
+              <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-[#0F172A]">
+                    Catatan Waste / Barang Rusak ({rangeWaste.length})
+                  </h2>
+                  <p className="text-xs text-[#475569] mt-0.5">
+                    Total estimasi kerugian waste periode terpilih:{' '}
+                    <span className="font-mono font-bold text-[#0F172A]">
+                      {formatRupiah(metrics.totalWaste)}
+                    </span>
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 no-print">
+                  <button
+                    type="button"
+                    onClick={handleExportWasteCsv}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap"
+                  >
+                    <Download className="w-4 h-4" />
+                    Ekspor CSV
+                  </button>
+                  {userId && (
+                    <button
+                      type="button"
+                      onClick={openWasteModal}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors whitespace-nowrap"
+                    >
+                      <PlusCircle className="w-4 h-4" />
+                      Catat Waste
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
+                      <th className="py-3 px-5 whitespace-nowrap">Waktu</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Item</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Jumlah</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Keterangan</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Kerugian</th>
+                      <th className="py-3 px-5 text-right whitespace-nowrap no-print">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                    {rangeWaste.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-10 px-6 text-center text-xs text-[#64748B]">
+                          Belum ada catatan waste atau barang rusak pada rentang waktu ini.
+                        </td>
+                      </tr>
+                    ) : (
+                      rangeWaste.map((w) => (
+                        <tr key={w.id} className="hover:bg-[#F4F8FB] transition-colors">
+                          <td className="py-3 px-5 text-xs font-mono text-[#475569] whitespace-nowrap">
+                            {formatDateTime(getWasteTime(w))}
+                          </td>
+                          <td className="py-3 px-4 font-semibold text-[#0F172A] whitespace-nowrap">
+                            {w.nama_item || '-'}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums text-[#0F172A] whitespace-nowrap">
+                            {formatNumber(getWasteQty(w))} {w.satuan || ''}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-[#475569]">
+                            {getWasteNote(w)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-amber-700 whitespace-nowrap">
+                            {formatRupiah(getWasteLoss(w))}
+                          </td>
+                          <td className="py-3 px-5 text-right whitespace-nowrap no-print">
+                            <button
+                              type="button"
+                              onClick={() => setDeleteWasteTarget(w)}
+                              aria-label={`Hapus catatan waste ${w.nama_item || w.id}`}
+                              className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: RIWAYAT TRANSAKSI DETAIL */}
+        {subTab === 'transaksi' && (
+          <div>
+            <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-xs text-[#475569]">
+                Menampilkan {tableRows.length} dari {filteredTransaksi.length} transaksi pada periode{' '}
+                <span className="font-semibold text-[#0F172A]">{periodBounds.label}</span>
+              </p>
+
+              <button
+                type="button"
+                onClick={handleExportTransaksiCsv}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap self-start sm:self-auto no-print"
+              >
+                <Download className="w-4 h-4" />
+                Ekspor CSV Transaksi
+              </button>
+            </div>
+
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
-                    <th className="py-3 px-5 whitespace-nowrap">Nomor Struk</th>
+                    <th className="py-3 px-5 whitespace-nowrap">No. Order</th>
                     <th className="py-3 px-4 whitespace-nowrap">Waktu</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Pelanggan / Meja</th>
                     <th className="py-3 px-4 whitespace-nowrap">Kasir</th>
                     <th className="py-3 px-4 whitespace-nowrap">Metode Bayar</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Total Bayar</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Laba Kotor</th>
-                    <th className="py-3 px-5 text-right whitespace-nowrap">Aksi</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">Total</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">Profit</th>
+                    <th className="py-3 px-5 text-right whitespace-nowrap no-print">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#EAF1F7] text-sm">
                   {loading ? (
                     Array.from({ length: 4 }).map((_, i) => (
                       <tr key={i} className="animate-pulse">
-                        <td className="py-3.5 px-5"><div className="h-4 w-28 bg-[#E4EDF5] rounded" /></td>
+                        <td className="py-3.5 px-5"><div className="h-4 w-24 bg-[#E4EDF5] rounded" /></td>
                         <td className="py-3.5 px-4"><div className="h-4 w-32 bg-[#E4EDF5] rounded" /></td>
+                        <td className="py-3.5 px-4"><div className="h-4 w-24 bg-[#E4EDF5] rounded" /></td>
                         <td className="py-3.5 px-4"><div className="h-4 w-20 bg-[#E4EDF5] rounded" /></td>
                         <td className="py-3.5 px-4"><div className="h-4 w-16 bg-[#E4EDF5] rounded" /></td>
                         <td className="py-3.5 px-4"><div className="h-4 w-24 bg-[#E4EDF5] rounded ml-auto" /></td>
                         <td className="py-3.5 px-4"><div className="h-4 w-20 bg-[#E4EDF5] rounded ml-auto" /></td>
-                        <td className="py-3.5 px-5"><div className="h-7 w-28 bg-[#E4EDF5] rounded ml-auto" /></td>
+                        <td className="py-3.5 px-5"><div className="h-7 w-24 bg-[#E4EDF5] rounded ml-auto" /></td>
                       </tr>
                     ))
                   ) : tableRows.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-14 px-6 text-center">
+                      <td colSpan={8} className="py-14 px-6 text-center">
                         <Receipt className="w-9 h-9 text-[#00A2E8]/60 mx-auto mb-2.5" />
                         <p className="text-sm font-semibold text-[#0F172A]">
                           Belum ada transaksi ditemukan
@@ -1786,9 +3062,8 @@ export function DashboardPage({
                     </tr>
                   ) : (
                     tableRows.map((trx) => {
-                      const totalBayar = Number(trx.total_bayar ?? 0);
-                      const totalHpp = Number(trx.total_hpp ?? 0);
-                      const laba = trx.is_void ? 0 : totalBayar - totalHpp;
+                      const fin = computeTransaksiFinancials(trx);
+                      const tableLabel = trx.nomor_meja || trx.meja;
 
                       return (
                         <tr
@@ -1812,31 +3087,43 @@ export function DashboardPage({
                           <td className="py-3 px-4 text-xs text-[#475569] font-mono tabular-nums whitespace-nowrap">
                             {formatDateTime(trx.tanggal)}
                           </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <span className="text-[#0F172A] font-medium block">
+                              {trx.nama_pelanggan?.trim() || 'Umum'}
+                            </span>
+                            {tableLabel && (
+                              <span className="text-[11px] text-[#0077AD] font-medium block">
+                                Meja {tableLabel}
+                              </span>
+                            )}
+                          </td>
                           <td className="py-3 px-4 text-[#0F172A] whitespace-nowrap">
                             {trx.nama_kasir || '-'}
                           </td>
-                          <td className="py-3 px-4 text-[#475569] whitespace-nowrap">
-                            {trx.metode_bayar || '-'}
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <span className="px-2 py-0.5 text-xs font-medium bg-[#F4F8FB] border border-[#DCE7F0] text-[#475569] rounded-md">
+                              {trx.metode_bayar || '-'}
+                            </span>
                           </td>
                           <td
                             className={`py-3 px-4 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
                               trx.is_void ? 'line-through text-[#94A3B8]' : 'text-[#0F172A]'
                             }`}
                           >
-                            {formatRupiah(totalBayar)}
+                            {formatRupiah(fin.totalBayar)}
                           </td>
                           <td
                             className={`py-3 px-4 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
                               trx.is_void
                                 ? 'text-red-600'
-                                : laba >= 0
+                                : fin.labaKotor >= 0
                                   ? 'text-emerald-700'
                                   : 'text-red-600'
                             }`}
                           >
-                            {trx.is_void ? 'Dibatalkan' : formatRupiah(laba)}
+                            {trx.is_void ? 'Dibatalkan' : formatRupiah(fin.labaKotor)}
                           </td>
-                          <td className="py-3 px-5 text-right whitespace-nowrap">
+                          <td className="py-3 px-5 text-right whitespace-nowrap no-print">
                             <button
                               type="button"
                               onClick={() => {
@@ -1847,7 +3134,7 @@ export function DashboardPage({
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0077AD] bg-[#F4F8FB] hover:bg-[#00A2E8] hover:text-white border border-[#CBD9E6] hover:border-[#00A2E8] rounded-lg transition-colors whitespace-nowrap"
                             >
                               <Receipt className="w-3.5 h-3.5" />
-                              Lihat Detail Struk
+                              Detail Struk
                             </button>
                           </td>
                         </tr>
@@ -1857,309 +3144,14 @@ export function DashboardPage({
                 </tbody>
               </table>
             </div>
-          </>
-        )}
-
-        {/* SUB-TAB 2: PENGELUARAN KAS */}
-        {subTab === 'pengeluaran' && (
-          <>
-            <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <p className="text-xs text-[#475569]">
-                  Total pengeluaran periode terpilih:{' '}
-                  <span className="font-mono font-bold text-[#0F172A]">
-                    {formatRupiah(metrics.totalPengeluaran)}
-                  </span>
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleExportPengeluaranCsv}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap"
-                >
-                  <Download className="w-4 h-4" />
-                  Ekspor CSV
-                </button>
-                {userId && (
-                  <button
-                    type="button"
-                    onClick={() => setExpenseOpen(true)}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors whitespace-nowrap"
-                  >
-                    <PlusCircle className="w-4 h-4" />
-                    Tambah Pengeluaran
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
-                    <th className="py-3 px-5 whitespace-nowrap">Waktu</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Kategori</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Keterangan</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Oleh</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Jumlah</th>
-                    <th className="py-3 px-5 text-right whitespace-nowrap">Aksi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#EAF1F7] text-sm">
-                  {rangePengeluaran.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-12 px-6 text-center text-xs text-[#64748B]">
-                        Belum ada pengeluaran kas tercatat pada rentang waktu ini.
-                      </td>
-                    </tr>
-                  ) : (
-                    rangePengeluaran.map((exp) => (
-                      <tr key={exp.id} className="hover:bg-[#F4F8FB] transition-colors">
-                        <td className="py-3 px-5 text-xs font-mono text-[#475569] whitespace-nowrap">
-                          {formatDateTime(getExpenseTime(exp))}
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <span className="px-2 py-0.5 text-xs font-semibold bg-[#F4F8FB] border border-[#DCE7F0] text-[#0077AD] rounded-md">
-                            {getExpenseCategory(exp)}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-[#0F172A] font-medium">
-                          {exp.keterangan}
-                        </td>
-                        <td className="py-3 px-4 text-xs text-[#475569] whitespace-nowrap">
-                          {getExpenseActor(exp)}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-red-700 whitespace-nowrap">
-                          {formatRupiah(getExpenseAmount(exp))}
-                        </td>
-                        <td className="py-3 px-5 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => setDeleteExpenseTarget(exp)}
-                            aria-label={`Hapus pengeluaran ${exp.keterangan}`}
-                            className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-
-        {/* SUB-TAB 2.5: WASTE LOG */}
-        {subTab === 'waste' && (
-          <>
-            <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <p className="text-xs text-[#475569]">
-                  Total estimasi kerugian waste periode terpilih:{' '}
-                  <span className="font-mono font-bold text-[#0F172A]">
-                    {formatRupiah(metrics.totalWaste)}
-                  </span>
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleExportWasteCsv}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap"
-                >
-                  <Download className="w-4 h-4" />
-                  Ekspor CSV
-                </button>
-                {userId && (
-                  <button
-                    type="button"
-                    onClick={openWasteModal}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors whitespace-nowrap"
-                  >
-                    <PlusCircle className="w-4 h-4" />
-                    Catat Waste
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
-                    <th className="py-3 px-5 whitespace-nowrap">Waktu</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Item</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Jumlah</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Keterangan</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Kerugian</th>
-                    <th className="py-3 px-5 text-right whitespace-nowrap">Aksi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#EAF1F7] text-sm">
-                  {rangeWaste.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-12 px-6 text-center text-xs text-[#64748B]">
-                        Belum ada catatan waste atau barang rusak pada rentang waktu ini.
-                      </td>
-                    </tr>
-                  ) : (
-                    rangeWaste.map((w) => (
-                      <tr key={w.id} className="hover:bg-[#F4F8FB] transition-colors">
-                        <td className="py-3 px-5 text-xs font-mono text-[#475569] whitespace-nowrap">
-                          {formatDateTime(getWasteTime(w))}
-                        </td>
-                        <td className="py-3 px-4 font-semibold text-[#0F172A] whitespace-nowrap">
-                          {w.nama_item || '-'}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-[#0F172A] whitespace-nowrap">
-                          {formatNumber(getWasteQty(w))} {w.satuan || ''}
-                        </td>
-                        <td className="py-3 px-4 text-xs text-[#475569]">
-                          {getWasteNote(w)}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-amber-700 whitespace-nowrap">
-                          {formatRupiah(getWasteLoss(w))}
-                        </td>
-                        <td className="py-3 px-5 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => setDeleteWasteTarget(w)}
-                            aria-label={`Hapus catatan waste ${w.nama_item || w.id}`}
-                            className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-
-        {/* SUB-TAB 3: SHIFT KASIR */}
-        {subTab === 'shift' && (
-          <>
-            <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <p className="text-xs text-[#475569]">
-                  Menampilkan {rangeShifts.length} riwayat shift kasir pada rentang terpilih
-                </p>
-                {totalActiveCashierCount > 0 && (
-                  <span className="px-2 py-0.5 text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-md">
-                    {totalActiveCashierCount} kasir sedang aktif
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={handleExportShiftCsv}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap self-start sm:self-auto"
-              >
-                <Download className="w-4 h-4" />
-                Ekspor CSV Shift
-              </button>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
-                    <th className="py-3 px-5 whitespace-nowrap">Kasir</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Status</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Waktu Buka</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Waktu Tutup</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Modal Awal</th>
-                    <th className="py-3 px-4 text-right whitespace-nowrap">Total Penjualan</th>
-                    <th className="py-3 px-5 text-right whitespace-nowrap">Selisih Kas</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#EAF1F7] text-sm">
-                  {rangeShifts.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="py-12 px-6 text-center text-xs text-[#64748B]">
-                        Belum ada data shift kasir pada rentang waktu ini.
-                      </td>
-                    </tr>
-                  ) : (
-                    rangeShifts.map((s) => {
-                      const active = isShiftActive(s);
-                      const isClosed = !active;
-                      const selisih = Number(s.selisih_kas ?? 0);
-                      const totalPenjualan = Number(s.total_penjualan ?? 0);
-                      const deviceName = getShiftDeviceName(s);
-                      const openTime = getShiftOpenTime(s);
-                      const closeTime = getShiftCloseTime(s);
-                      return (
-                        <tr
-                          key={s.id}
-                          onClick={() => setSelectedShift(s)}
-                          className="hover:bg-[#F4F8FB] transition-colors cursor-pointer"
-                        >
-                          <td className="py-3 px-5 whitespace-nowrap">
-                            <span className="font-semibold text-[#0F172A] block">
-                              {getShiftCashierName(s, karyawan)}
-                            </span>
-                            {deviceName && (
-                              <span className="text-[11px] text-[#64748B] block">
-                                {deviceName}
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 whitespace-nowrap">
-                            <span
-                              className={`px-2 py-0.5 text-xs font-semibold rounded-md border ${
-                                isClosed
-                                  ? 'bg-slate-100 text-slate-600 border-slate-200'
-                                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              }`}
-                            >
-                              {isClosed ? 'OFFLINE' : 'AKTIF'}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-xs font-mono text-[#475569] whitespace-nowrap">
-                            {formatDateTime(openTime)}
-                          </td>
-                          <td className="py-3 px-4 text-xs font-mono text-[#475569] whitespace-nowrap">
-                            {closeTime ? formatDateTime(closeTime) : '-'}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums text-[#0F172A] whitespace-nowrap">
-                            {formatRupiah(s.modal_awal)}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums text-[#0077AD] font-semibold whitespace-nowrap">
-                            {formatRupiah(totalPenjualan)}
-                          </td>
-                          <td
-                            className={`py-3 px-5 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
-                              selisih < 0
-                                ? 'text-red-600'
-                                : selisih > 0
-                                  ? 'text-emerald-700'
-                                  : 'text-[#475569]'
-                            }`}
-                          >
-                            {formatRupiah(selisih)}
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </>
+          </div>
         )}
       </section>
 
       {/* Cash Expense Modal */}
       {expenseOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px] no-print"
           role="dialog"
           aria-modal="true"
           aria-labelledby="expense-modal-title"
@@ -2171,8 +3163,7 @@ export function DashboardPage({
                   Catat Pengeluaran Kas
                 </h2>
                 <p className="text-xs text-[#64748B] mt-0.5">
-                  Otomatis menyertakan <code className="font-mono">cloud_id</code> &amp;{' '}
-                  <code className="font-mono">local_id</code>
+                  Tersimpan otomatis ke laporan keuangan toko
                 </p>
               </div>
               <button
@@ -2265,7 +3256,7 @@ export function DashboardPage({
       {/* Waste Log Modal */}
       {wasteOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px] no-print"
           role="dialog"
           aria-modal="true"
           aria-labelledby="waste-modal-title"
@@ -2277,8 +3268,7 @@ export function DashboardPage({
                   Catat Waste / Barang Rusak
                 </h2>
                 <p className="text-xs text-[#64748B] mt-0.5">
-                  Tersinkron ke <code className="font-mono">waste_log</code> dengan{' '}
-                  <code className="font-mono">cloud_id</code> &amp; <code className="font-mono">local_id</code>
+                  Tersinkron ke log waste &amp; inventori
                 </p>
               </div>
               <button
@@ -2532,9 +3522,9 @@ export function DashboardPage({
       )}
 
       {/* Receipt Detail & Void Transaction Modal */}
-      {activeReceipt && (
+      {activeReceipt && activeReceiptFin && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px] no-print"
           role="dialog"
           aria-modal="true"
           aria-labelledby="receipt-modal-title"
@@ -2590,11 +3580,14 @@ export function DashboardPage({
                     {activeReceipt.metode_bayar || '-'}
                   </span>
                 </div>
-                {activeReceipt.nama_pelanggan && (
+                {(activeReceipt.nama_pelanggan || activeReceipt.nomor_meja || activeReceipt.meja) && (
                   <div>
-                    <span className="text-xs text-[#64748B] block">Pelanggan</span>
+                    <span className="text-xs text-[#64748B] block">Pelanggan / Meja</span>
                     <span className="font-semibold text-[#0F172A]">
-                      {activeReceipt.nama_pelanggan}
+                      {activeReceipt.nama_pelanggan || 'Umum'}
+                      {activeReceipt.nomor_meja || activeReceipt.meja
+                        ? ` (Meja ${activeReceipt.nomor_meja || activeReceipt.meja})`
+                        : ''}
                     </span>
                   </div>
                 )}
@@ -2662,26 +3655,51 @@ export function DashboardPage({
               {/* Totals Summary */}
               <div className="pt-4 border-t border-[#E6EEF5] space-y-2 text-sm">
                 <div className="flex items-center justify-between text-[#475569]">
+                  <span>Subtotal</span>
+                  <span className="font-mono tabular-nums">
+                    {formatRupiah(activeReceiptFin.subtotal)}
+                  </span>
+                </div>
+                {activeReceiptFin.diskon > 0 && (
+                  <div className="flex items-center justify-between text-red-600">
+                    <span>Diskon</span>
+                    <span className="font-mono tabular-nums">
+                      -{formatRupiah(activeReceiptFin.diskon)}
+                    </span>
+                  </div>
+                )}
+                {activeReceiptFin.service > 0 && (
+                  <div className="flex items-center justify-between text-[#475569]">
+                    <span>Service Charge</span>
+                    <span className="font-mono tabular-nums">
+                      +{formatRupiah(activeReceiptFin.service)}
+                    </span>
+                  </div>
+                )}
+                {activeReceiptFin.pajak > 0 && (
+                  <div className="flex items-center justify-between text-[#475569]">
+                    <span>Pajak</span>
+                    <span className="font-mono tabular-nums">
+                      +{formatRupiah(activeReceiptFin.pajak)}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between text-[#475569]">
                   <span>Total Modal (HPP)</span>
                   <span className="font-mono tabular-nums">
-                    {formatRupiah(activeReceipt.total_hpp)}
+                    {formatRupiah(activeReceiptFin.totalHpp)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-emerald-700 font-medium">
                   <span>Estimasi Laba Kotor</span>
                   <span className="font-mono tabular-nums">
-                    {activeReceipt.is_void
-                      ? formatRupiah(0)
-                      : formatRupiah(
-                          Number(activeReceipt.total_bayar ?? 0) -
-                            Number(activeReceipt.total_hpp ?? 0)
-                        )}
+                    {formatRupiah(activeReceiptFin.labaKotor)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between pt-2 border-t border-dashed border-[#CBD9E6] text-base font-bold text-[#0F172A]">
                   <span>Total Bayar</span>
                   <span className="font-mono tabular-nums text-[#0077AD]">
-                    {formatRupiah(activeReceipt.total_bayar)}
+                    {formatRupiah(activeReceiptFin.totalBayar)}
                   </span>
                 </div>
               </div>
@@ -2766,7 +3784,7 @@ export function DashboardPage({
       {/* Hold Order / Open Bill Detail Modal */}
       {activeHoldOrder && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px] no-print"
           role="dialog"
           aria-modal="true"
           aria-labelledby="hold-order-modal-title"
@@ -2806,7 +3824,6 @@ export function DashboardPage({
             </div>
 
             <div className="p-6 overflow-y-auto space-y-5">
-              {/* Metadata Summary */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 text-sm pb-4 border-b border-[#E6EEF5]">
                 <div>
                   <span className="text-xs text-[#64748B] block">Pemesan</span>
@@ -2847,7 +3864,6 @@ export function DashboardPage({
                 );
               })()}
 
-              {/* Parsed Items List */}
               <div>
                 <h4 className="text-xs font-semibold text-[#475569] mb-2.5">
                   Daftar Item Pesanan
@@ -2908,7 +3924,6 @@ export function DashboardPage({
                 )}
               </div>
 
-              {/* Totals Summary */}
               <div className="pt-4 border-t border-[#E6EEF5] space-y-2 text-sm">
                 <div className="flex items-center justify-between text-[#475569]">
                   <span>Total Porsi</span>
@@ -2956,9 +3971,9 @@ export function DashboardPage({
       )}
 
       {/* Shift Kasir Detail Modal */}
-      {activeShiftDetail && (
+      {activeShiftDetail && activeShiftCashSummary && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px] no-print"
           role="dialog"
           aria-modal="true"
           aria-labelledby="shift-detail-modal-title"
@@ -2976,12 +3991,12 @@ export function DashboardPage({
                   </h3>
                   <span
                     className={`px-2 py-0.5 text-xs font-semibold rounded-md border ${
-                      isShiftActive(activeShiftDetail)
+                      activeShiftCashSummary.active
                         ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                         : 'bg-slate-100 text-slate-600 border-slate-200'
                     }`}
                   >
-                    {isShiftActive(activeShiftDetail) ? 'AKTIF' : 'OFFLINE'}
+                    {activeShiftCashSummary.active ? 'AKTIF' : 'SELESAI'}
                   </span>
                 </div>
                 <p className="text-xs text-[#475569] mt-1">
@@ -3025,39 +4040,65 @@ export function DashboardPage({
                 <div className="flex items-center justify-between text-[#475569]">
                   <span>Modal Awal</span>
                   <span className="font-mono tabular-nums font-semibold text-[#0F172A]">
-                    {formatRupiah(activeShiftDetail.modal_awal ?? 0)}
+                    {formatRupiah(activeShiftCashSummary.modalAwal)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-[#475569]">
                   <span>Penjualan Tunai</span>
                   <span className="font-mono tabular-nums">
-                    {formatRupiah(activeShiftDetail.total_penjualan_tunai ?? 0)}
+                    {formatRupiah(activeShiftCashSummary.penjualanTunai)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-[#475569]">
                   <span>Penjualan Non-Tunai</span>
                   <span className="font-mono tabular-nums">
-                    {formatRupiah(activeShiftDetail.total_penjualan_non_tunai ?? 0)}
+                    {formatRupiah(activeShiftCashSummary.penjualanNonTunai)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[#475569]">
+                  <span>Pengeluaran Kas Shift</span>
+                  <span className="font-mono tabular-nums text-red-600">
+                    -{formatRupiah(activeShiftCashSummary.pengeluaranShift)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between pt-2 border-t border-[#E6EEF5] font-semibold text-[#0F172A]">
+                  <span>Kas Akhir Sistem</span>
+                  <span className="font-mono tabular-nums">
+                    {formatRupiah(activeShiftCashSummary.kasAkhirSistem)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[#475569]">
+                  <span>Kas Akhir Aktual</span>
+                  <span className="font-mono tabular-nums font-semibold text-[#0F172A]">
+                    {activeShiftCashSummary.kasAkhirAktual !== null
+                      ? formatRupiah(activeShiftCashSummary.kasAkhirAktual)
+                      : 'Berjalan'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between pt-2 border-t border-dashed border-[#CBD9E6] font-semibold text-[#0F172A]">
-                  <span>Total Penjualan</span>
+                  <span>Total Penjualan Shift</span>
                   <span className="font-mono tabular-nums text-[#0077AD]">
-                    {formatRupiah(activeShiftDetail.total_penjualan ?? 0)}
+                    {formatRupiah(activeShiftCashSummary.totalPenjualan)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between pt-1 text-[#475569]">
                   <span>Selisih Kas</span>
                   <span
                     className={`font-mono tabular-nums font-semibold ${
-                      Number(activeShiftDetail.selisih_kas ?? 0) < 0
-                        ? 'text-red-600'
-                        : Number(activeShiftDetail.selisih_kas ?? 0) > 0
-                          ? 'text-emerald-700'
-                          : 'text-[#475569]'
+                      activeShiftCashSummary.selisihKas === null
+                        ? 'text-[#64748B]'
+                        : activeShiftCashSummary.selisihKas < 0
+                          ? 'text-red-600'
+                          : 'text-emerald-700'
                     }`}
                   >
-                    {formatRupiah(activeShiftDetail.selisih_kas ?? 0)}
+                    {activeShiftCashSummary.selisihKas === null
+                      ? '-'
+                      : activeShiftCashSummary.selisihKas === 0
+                        ? 'Rp 0 (Pas)'
+                        : `${activeShiftCashSummary.selisihKas > 0 ? '+' : ''}${formatRupiah(
+                            activeShiftCashSummary.selisihKas
+                          )}`}
                   </span>
                 </div>
               </div>

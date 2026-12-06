@@ -9,6 +9,7 @@ import {
   QrCode,
   RefreshCw,
   Settings,
+  User,
   UtensilsCrossed,
 } from 'lucide-react';
 import {
@@ -54,7 +55,7 @@ const NAV_ITEMS: { id: NavTab; label: string; shortLabel: string; icon: typeof B
   { id: 'dashboard', label: 'Dashboard & Laporan', shortLabel: 'Laporan', icon: BarChart3 },
   { id: 'menus', label: 'Manajemen Menu', shortLabel: 'Menu', icon: UtensilsCrossed },
   { id: 'online-menu', label: 'Online Menu', shortLabel: 'Katalog', icon: QrCode },
-  { id: 'inventory', label: 'Stok Bahan Baku', shortLabel: 'Stok', icon: Package },
+  { id: 'inventory', label: 'Stok & Bahan Baku', shortLabel: 'Stok', icon: Package },
   { id: 'settings', label: 'Pengaturan Toko', shortLabel: 'Toko', icon: Settings },
 ];
 
@@ -211,6 +212,25 @@ async function fetchAllShiftKasir(userId: string): Promise<{ data: ShiftKasir[] 
   return { data: allRows, error: null };
 }
 
+async function fetchAllLogStok(userId: string): Promise<{ data: LogStok[] | null; error: unknown }> {
+  const allRows: LogStok[] = [];
+  const pageSize = 1000;
+  for (let page = 0; page < 5; page += 1) {
+    const from = page * pageSize;
+    const to = from + pageSize - 1;
+    const { data, error } = await supabase
+      .from('log_stok')
+      .select('*')
+      .eq('user_id', userId)
+      .range(from, to);
+    if (error) return { data: null, error };
+    const batch = (data as LogStok[]) ?? [];
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  return { data: allRows, error: null };
+}
+
 const sortTransaksiDesc = (a: Transaksi, b: Transaksi) =>
   normalizeTimestamp(b.tanggal ?? b.waktu) - normalizeTimestamp(a.tanggal ?? a.waktu);
 
@@ -251,6 +271,7 @@ export default function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [sidebarHovered, setSidebarHovered] = useState(false);
 
   const [profile, setProfile] = useState<Profile | null>(null);
   const [menus, setMenus] = useState<MenuItem[]>([]);
@@ -388,7 +409,7 @@ export default function App() {
             .select('*')
             .eq('user_id', userId),
           fetchAllShiftKasir(userId),
-          supabase.from('log_stok').select('*').eq('user_id', userId).limit(200),
+          fetchAllLogStok(userId),
           supabase.from('hold_orders').select('*').eq('user_id', userId).limit(100),
           supabase.from('karyawan').select('*').eq('user_id', userId),
           supabase.from('kategori').select('*').eq('user_id', userId),
@@ -596,20 +617,41 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F4F8FB] text-[#0F172A] flex flex-col lg:flex-row">
-      {/* Desktop Left Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-[264px] lg:fixed lg:inset-y-0 lg:left-0 bg-white border-r border-[#DCE7F0] z-30">
+      {/* Desktop Left Sidebar (Auto-Minimize Icon Rail, expands on hover) */}
+      <aside
+        onMouseEnter={() => setSidebarHovered(true)}
+        onMouseLeave={() => setSidebarHovered(false)}
+        className={`hidden lg:flex lg:flex-col lg:fixed lg:inset-y-0 lg:left-0 bg-white border-r border-[#DCE7F0] z-30 transition-all duration-200 ease-out overflow-hidden ${
+          sidebarHovered ? 'lg:w-[264px] shadow-xl' : 'lg:w-[76px]'
+        }`}
+      >
         {/* Brand Header */}
-        <div className="p-6 border-b border-[#E6EEF5]">
-          <div className="min-w-0">
-            <span className="text-base font-bold text-[#0F172A] block truncate">
-              {storeName}
-            </span>
-            <span className="text-xs text-[#64748B] block truncate">Qilo Point of Sale</span>
+        <div
+          className={`border-b border-[#E6EEF5] flex items-center transition-all duration-200 ${
+            sidebarHovered ? 'p-5 gap-3' : 'py-5 px-0 justify-center'
+          }`}
+        >
+          <div
+            title={storeName}
+            className="w-10 h-10 rounded-xl bg-[#00A2E8] text-white flex items-center justify-center shrink-0"
+          >
+            <Coffee className="w-5 h-5" />
           </div>
+          {sidebarHovered && (
+            <div className="min-w-0">
+              <span className="text-base font-bold text-[#0F172A] block truncate">
+                {storeName}
+              </span>
+              <span className="text-xs text-[#64748B] block truncate">Qilo Point of Sale</span>
+            </div>
+          )}
         </div>
 
         {/* Navigation Links */}
-        <nav className="flex-1 p-4 space-y-1.5 overflow-y-auto" aria-label="Menu utama">
+        <nav
+          className={`flex-1 space-y-1.5 overflow-y-auto ${sidebarHovered ? 'p-4' : 'p-3'}`}
+          aria-label="Menu utama"
+        >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
@@ -617,27 +659,42 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
+                title={item.label}
+                aria-label={item.label}
                 onClick={() => setActiveTab(item.id)}
-                className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap ${
+                className={`relative w-full flex items-center rounded-xl text-sm font-semibold transition-colors whitespace-nowrap ${
+                  sidebarHovered
+                    ? 'justify-between gap-3 px-3.5 py-2.5'
+                    : 'justify-center px-0 py-2.5'
+                } ${
                   isActive
                     ? 'bg-[#00A2E8] text-white'
                     : 'text-[#475569] hover:bg-[#F4F8FB] hover:text-[#0F172A]'
                 }`}
               >
-                <span className="flex items-center gap-3 min-w-0">
-                  <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-white' : ''}`} />
-                  <span className="truncate">{item.label}</span>
+                <span
+                  className={`flex items-center min-w-0 ${sidebarHovered ? 'gap-3' : 'justify-center'}`}
+                >
+                  <Icon className={`w-[18px] h-[18px] shrink-0 ${isActive ? 'text-white' : ''}`} />
+                  {sidebarHovered && <span className="truncate">{item.label}</span>}
                 </span>
+
                 {item.id === 'inventory' && lowStockCount > 0 && (
-                  <span
-                    className={`px-2 py-0.5 text-[11px] font-mono font-bold rounded-md shrink-0 ${
-                      isActive
-                        ? 'bg-red-500 text-white'
-                        : 'bg-red-50 text-red-700 border border-red-200'
-                    }`}
-                  >
-                    {lowStockCount}
-                  </span>
+                  sidebarHovered ? (
+                    <span
+                      className={`px-2 py-0.5 text-[11px] font-mono font-bold rounded-md shrink-0 ${
+                        isActive
+                          ? 'bg-red-500 text-white'
+                          : 'bg-red-50 text-red-700 border border-red-200'
+                      }`}
+                    >
+                      {lowStockCount}
+                    </span>
+                  ) : (
+                    <span className="absolute top-1 right-2 min-w-[16px] h-4 px-1 text-[10px] font-mono font-bold bg-red-600 text-white rounded-full flex items-center justify-center leading-none">
+                      {lowStockCount}
+                    </span>
+                  )
                 )}
               </button>
             );
@@ -645,26 +702,45 @@ export default function App() {
         </nav>
 
         {/* Account & Logout Footer */}
-        <div className="p-4 border-t border-[#E6EEF5] space-y-3">
-          <div className="px-3 py-2.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5]">
-            <span className="text-[11px] text-[#64748B] block">Akun Terhubung</span>
-            {profile?.nama_pemilik?.trim() && (
-              <span className="text-xs font-bold text-[#0F172A] block truncate mt-0.5">
-                {profile.nama_pemilik.trim()}
+        <div
+          className={`border-t border-[#E6EEF5] space-y-2.5 ${sidebarHovered ? 'p-4' : 'p-3'}`}
+        >
+          {sidebarHovered ? (
+            <div className="px-3 py-2.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5]">
+              <span className="text-[11px] text-[#64748B] block">Akun Terhubung</span>
+              {profile?.nama_pemilik?.trim() && (
+                <span className="text-xs font-bold text-[#0F172A] block truncate mt-0.5">
+                  {profile.nama_pemilik.trim()}
+                </span>
+              )}
+              <span className="text-xs font-semibold text-[#475569] block truncate mt-0.5">
+                {userEmail}
               </span>
-            )}
-            <span className="text-xs font-semibold text-[#475569] block truncate mt-0.5">
-              {userEmail}
-            </span>
-          </div>
+            </div>
+          ) : (
+            <div
+              title={
+                profile?.nama_pemilik?.trim()
+                  ? `${profile.nama_pemilik.trim()} (${userEmail})`
+                  : userEmail
+              }
+              className="w-10 h-10 mx-auto rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] flex items-center justify-center text-[#0077AD]"
+            >
+              <User className="w-4 h-4" />
+            </div>
+          )}
 
           <button
             type="button"
             onClick={handleLogout}
-            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-red-700 bg-white hover:bg-red-50 border border-[#DCE7F0] hover:border-red-200 rounded-xl transition-colors whitespace-nowrap"
+            title="Logout"
+            aria-label="Logout"
+            className={`w-full flex items-center justify-center text-sm font-semibold text-red-700 bg-white hover:bg-red-50 border border-[#DCE7F0] hover:border-red-200 rounded-xl transition-colors whitespace-nowrap ${
+              sidebarHovered ? 'gap-2 px-4 py-2.5' : 'px-0 py-2.5'
+            }`}
           >
-            <LogOut className="w-4 h-4" />
-            Logout
+            <LogOut className="w-4 h-4 shrink-0" />
+            {sidebarHovered && <span>Logout</span>}
           </button>
         </div>
       </aside>
@@ -701,7 +777,7 @@ export default function App() {
       </header>
 
       {/* Main Content Area */}
-      <div className="flex-1 lg:pl-[264px] flex flex-col min-h-screen pb-20 lg:pb-0">
+      <div className="flex-1 lg:pl-[76px] flex flex-col min-h-screen pb-20 lg:pb-0">
         {/* Desktop Context Top Bar */}
         <div className="hidden lg:flex items-center justify-between gap-6 px-8 py-4 bg-white/85 backdrop-blur-xs border-b border-[#E6EEF5] sticky top-0 z-20">
           <div className="flex items-center gap-2 text-xs text-[#475569]">
@@ -745,6 +821,7 @@ export default function App() {
           {activeTab === 'dashboard' && (
             <DashboardPage
               userId={userId}
+              storeName={profile?.nama_toko ?? undefined}
               transaksi={transaksi}
               pengeluaranKas={pengeluaranKas}
               wasteLog={wasteLog}
@@ -778,6 +855,7 @@ export default function App() {
               syncing={syncing}
               onRefresh={() => fetchAllData(true, false)}
               onManualRefresh={() => fetchAllData(true, true)}
+              onNavigateToInventory={() => setActiveTab('inventory')}
               onNotify={notify}
             />
           )}

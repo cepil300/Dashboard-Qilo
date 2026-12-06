@@ -3,6 +3,7 @@ import { formatRupiah, formatShortDateLabel } from '../utils/format';
 
 export interface DailySalesPoint {
   dateKey: string;
+  label?: string;
   omzet: number;
   laba: number;
   count: number;
@@ -10,10 +11,11 @@ export interface DailySalesPoint {
 
 interface SalesChartProps {
   data: DailySalesPoint[];
+  granularity?: 'hour' | 'day';
   loading?: boolean;
 }
 
-export function SalesChart({ data, loading }: SalesChartProps) {
+export function SalesChart({ data, granularity = 'day', loading }: SalesChartProps) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
 
   const chartGeometry = useMemo(() => {
@@ -30,7 +32,6 @@ export function SalesChart({ data, loading }: SalesChartProps) {
       10000,
       ...data.map((d) => Math.max(d.omzet, d.laba, 0))
     );
-    // Nice rounded ceiling
     const magnitude = Math.pow(10, Math.floor(Math.log10(maxVal)));
     const niceMax = Math.ceil(maxVal / (magnitude / 2)) * (magnitude / 2);
 
@@ -46,7 +47,13 @@ export function SalesChart({ data, loading }: SalesChartProps) {
           : padLeft + (idx / (data.length - 1)) * plotW;
       const yOmzet = padTop + plotH - (Math.max(0, d.omzet) / niceMax) * plotH;
       const yLaba = padTop + plotH - (Math.max(0, d.laba) / niceMax) * plotH;
-      return { ...d, x, yOmzet, yLaba };
+      return {
+        ...d,
+        displayLabel: d.label ?? formatShortDateLabel(d.dateKey),
+        x,
+        yOmzet,
+        yLaba,
+      };
     });
 
     const buildLinePath = (pts: { x: number; y: number }[]) => {
@@ -99,16 +106,19 @@ export function SalesChart({ data, loading }: SalesChartProps) {
   if (data.length === 0) {
     return (
       <div className="h-[260px] flex flex-col items-center justify-center text-center px-4">
-        <p className="text-sm font-medium text-[#0F172A]">Belum ada data penjualan pada rentang waktu ini</p>
+        <p className="text-sm font-medium text-[#0F172A]">
+          Belum ada data penjualan pada rentang waktu ini
+        </p>
         <p className="text-xs text-[#64748B] mt-1">
-          Grafik tren omzet dan laba bersih harian akan muncul otomatis setelah transaksi masuk.
+          Grafik tren omzet dan laba kotor {granularity === 'hour' ? 'per jam' : 'per tanggal'} akan muncul otomatis setelah transaksi masuk.
         </p>
       </div>
     );
   }
 
   const activePoint = hoveredIndex !== null ? chartGeometry.points[hoveredIndex] : null;
-  const labelInterval = Math.max(1, Math.ceil(chartGeometry.points.length / 7));
+  const maxXLabels = granularity === 'hour' ? 8 : 7;
+  const labelInterval = Math.max(1, Math.ceil(chartGeometry.points.length / maxXLabels));
 
   return (
     <div className="w-full relative select-none">
@@ -117,29 +127,31 @@ export function SalesChart({ data, loading }: SalesChartProps) {
         <div className="flex items-center gap-5 text-xs font-medium text-[#0F172A]">
           <span className="inline-flex items-center gap-2">
             <span className="w-3 h-1 rounded-full bg-[#00A2E8]" />
-            Omzet Harian
+            {granularity === 'hour' ? 'Omzet Per Jam' : 'Omzet Harian'}
           </span>
           <span className="inline-flex items-center gap-2">
             <span className="w-3 h-1 rounded-full bg-[#0F172A]" />
-            Laba Bersih
+            Laba Kotor
           </span>
         </div>
 
         {activePoint ? (
-          <div className="flex items-center gap-3 text-xs text-[#0F172A] font-mono tabular-nums bg-[#F4F8FB] border border-[#DCE7F0] px-3 py-1 rounded-lg">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs text-[#0F172A] font-mono tabular-nums bg-[#F4F8FB] border border-[#DCE7F0] px-3 py-1 rounded-lg">
             <span className="font-semibold text-[#0077AD]">
-              {formatShortDateLabel(activePoint.dateKey)}
+              {granularity === 'hour' ? `Jam ${activePoint.displayLabel}` : activePoint.displayLabel}
             </span>
             <span className="text-[#94A3B8]">·</span>
             <span>Omzet {formatRupiah(activePoint.omzet)}</span>
             <span className="text-[#94A3B8]">·</span>
-            <span className="text-emerald-700 font-semibold">Laba {formatRupiah(activePoint.laba)}</span>
+            <span className="text-emerald-700 font-semibold">
+              Laba Kotor {formatRupiah(activePoint.laba)}
+            </span>
             <span className="text-[#94A3B8]">·</span>
             <span>{activePoint.count} trx</span>
           </div>
         ) : (
           <span className="text-xs text-[#64748B]">
-            Arahkan kursor ke titik grafik untuk rincian harian
+            Arahkan kursor ke titik grafik untuk rincian {granularity === 'hour' ? 'per jam' : 'harian'}
           </span>
         )}
       </div>
@@ -149,7 +161,7 @@ export function SalesChart({ data, loading }: SalesChartProps) {
           viewBox={`0 0 ${chartGeometry.width} ${chartGeometry.height}`}
           className="w-full h-auto min-w-[540px] max-h-[280px]"
           role="img"
-          aria-label="Grafik tren omzet dan laba bersih harian"
+          aria-label={`Grafik tren omzet dan laba kotor ${granularity === 'hour' ? 'per jam' : 'per tanggal'}`}
         >
           <defs>
             <linearGradient id="omzetAreaGrad" x1="0" y1="0" x2="0" y2="1">
@@ -199,7 +211,7 @@ export function SalesChart({ data, loading }: SalesChartProps) {
             />
           )}
 
-          {/* Laba Bersih Line */}
+          {/* Laba Kotor Line */}
           {chartGeometry.points.length > 1 && (
             <path
               d={chartGeometry.labaPath}
@@ -242,7 +254,7 @@ export function SalesChart({ data, loading }: SalesChartProps) {
                     className="fill-[#64748B] text-[11px]"
                     style={{ fontFamily: 'var(--font-sans)' }}
                   >
-                    {formatShortDateLabel(pt.dateKey)}
+                    {pt.displayLabel}
                   </text>
                 )}
 

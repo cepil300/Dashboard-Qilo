@@ -87,6 +87,22 @@ export function formatElapsedDuration(ts: number | string | null | undefined): s
   return remHours > 0 ? `${days} hari ${remHours} jam` : `${days} hari`;
 }
 
+export function toLocalDateInput(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function parseLocalDateBoundary(dateStr: string, endOfDay: boolean): number | null {
+  if (!dateStr) return null;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return endOfDay
+    ? new Date(y, m - 1, d, 23, 59, 59, 999).getTime()
+    : new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+}
+
 export function formatDateKey(ts: number | string | null | undefined): string {
   const ms = getSortableTimeMs(ts);
   if (!ms) return '';
@@ -97,14 +113,78 @@ export function formatDateKey(ts: number | string | null | undefined): string {
   return `${year}-${month}-${day}`;
 }
 
+export function formatHourKey(ts: number | string | null | undefined): string {
+  const ms = getSortableTimeMs(ts);
+  if (!ms) return '';
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:00`;
+}
+
 export function formatShortDateLabel(dateKey: string): string {
   if (!dateKey) return '';
+  if (/^\d{2}:\d{2}$/.test(dateKey)) return dateKey;
   const [y, m, d] = dateKey.split('-').map(Number);
   if (!y || !m || !d) return dateKey;
   return new Intl.DateTimeFormat('id-ID', {
     day: '2-digit',
     month: 'short',
   }).format(new Date(y, m - 1, d));
+}
+
+export type PaymentCategory = 'Tunai' | 'QRIS' | 'Transfer' | 'Lainnya';
+
+export function normalizePaymentMethodCategory(rawMethod: string | null | undefined): PaymentCategory {
+  const norm = (rawMethod ?? '').trim().toUpperCase();
+  if (!norm || norm === 'TUNAI' || norm === 'CASH' || norm.includes('TUNAI') || norm.includes('CASH')) {
+    return 'Tunai';
+  }
+  if (norm.includes('QRIS') || norm === 'QR' || norm.includes('QR PAY')) {
+    return 'QRIS';
+  }
+  if (
+    norm.includes('TRANSFER') ||
+    norm.includes('BANK') ||
+    norm.includes('BCA') ||
+    norm.includes('BRI') ||
+    norm.includes('BNI') ||
+    norm.includes('MANDIRI') ||
+    norm.includes('EDC') ||
+    norm.includes('DEBIT')
+  ) {
+    return 'Transfer';
+  }
+  return 'Lainnya';
+}
+
+export function computeTransaksiFinancials(t: Transaksi): {
+  subtotal: number;
+  diskon: number;
+  pajak: number;
+  service: number;
+  totalBayar: number;
+  totalHpp: number;
+  labaKotor: number;
+} {
+  const totalBayar = Number(t.total_bayar ?? 0);
+  const totalHpp = Number(t.total_hpp ?? t.total_modal ?? 0);
+  const diskon = Number(t.diskon ?? 0);
+  const pajak = Number(t.pajak ?? 0);
+  const service = Number(t.service ?? t.service_charge ?? 0);
+  const rawSubtotal = t.subtotal;
+  const subtotal =
+    rawSubtotal !== undefined && rawSubtotal !== null
+      ? Number(rawSubtotal)
+      : Math.max(0, totalBayar + diskon - pajak - service);
+  const labaKotor = t.is_void ? 0 : totalBayar - totalHpp;
+  return {
+    subtotal,
+    diskon,
+    pajak,
+    service,
+    totalBayar,
+    totalHpp,
+    labaKotor,
+  };
 }
 
 export interface ParsedReceiptAddOn {

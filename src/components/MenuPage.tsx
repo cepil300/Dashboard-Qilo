@@ -1,13 +1,14 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
-  ArrowUpCircle,
+  ArrowRight,
   Calculator,
   Coffee,
   Edit3,
   FolderKanban,
   Layers,
   Loader2,
+  Package,
   Plus,
   RefreshCw,
   Search,
@@ -17,7 +18,6 @@ import {
 } from 'lucide-react';
 import {
   adaptiveMutate,
-  catatPengeluaranKas,
   deleteByForeignKeys,
   deleteRecord,
   generateCloudId,
@@ -34,6 +34,11 @@ import {
   type ResepMenu,
 } from '../lib/supabase';
 import { formatNumber, formatRupiah } from '../utils/format';
+import {
+  computeMenuAvailability,
+  findBahanForRecipe,
+  getRecipesForMenu,
+} from '../utils/menuAvailability';
 import { ConfirmModal } from './ConfirmModal';
 
 interface MenuPageProps {
@@ -49,6 +54,7 @@ interface MenuPageProps {
   syncing?: boolean;
   onRefresh: () => Promise<void>;
   onManualRefresh?: () => Promise<void>;
+  onNavigateToInventory?: () => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
@@ -108,41 +114,6 @@ interface RecipeMetrics {
     possiblePortions: number;
   } | null;
   rowDetails: RecipeRowDetail[];
-}
-
-function getRecipesForMenu(menu: MenuItem, resepMenu: ResepMenu[]): ResepMenu[] {
-  return resepMenu.filter(
-    (r) =>
-      r.menu_id === menu.id ||
-      (Boolean(menu.cloud_id) && r.menu_id === menu.cloud_id) ||
-      (menu.local_id !== null &&
-        menu.local_id !== undefined &&
-        r.menu_local_id === menu.local_id)
-  );
-}
-
-function findBahanForRecipeRow(
-  recipe: {
-    bahan_id?: string | null;
-    bahan_baku_id?: string | null;
-    bahan_local_id?: number | null;
-    bahan_baku_local_id?: number | null;
-  },
-  bahanBaku: BahanBaku[]
-): BahanBaku | undefined {
-  return bahanBaku.find(
-    (item) =>
-      (Boolean(recipe.bahan_id) &&
-        (item.id === recipe.bahan_id || item.cloud_id === recipe.bahan_id)) ||
-      (Boolean(recipe.bahan_baku_id) &&
-        (item.id === recipe.bahan_baku_id || item.cloud_id === recipe.bahan_baku_id)) ||
-      (recipe.bahan_local_id !== null &&
-        recipe.bahan_local_id !== undefined &&
-        item.local_id === recipe.bahan_local_id) ||
-      (recipe.bahan_baku_local_id !== null &&
-        recipe.bahan_baku_local_id !== undefined &&
-        item.local_id === recipe.bahan_baku_local_id)
-  );
 }
 
 function computeRecipeMetrics(
@@ -225,6 +196,7 @@ export function MenuPage({
   syncing = false,
   onRefresh,
   onManualRefresh,
+  onNavigateToInventory,
   onNotify,
 }: MenuPageProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -257,13 +229,6 @@ export function MenuPage({
   const [savingAddon, setSavingAddon] = useState(false);
   const [deleteAddonTarget, setDeleteAddonTarget] = useState<AddOn | null>(null);
   const [deletingAddon, setDeletingAddon] = useState(false);
-
-  // Restock Produk Jadi modal
-  const [restockTarget, setRestockTarget] = useState<MenuItem | null>(null);
-  const [tambahStokMenu, setTambahStokMenu] = useState('');
-  const [catatKasKulakan, setCatatKasKulakan] = useState(false);
-  const [hargaKulakanPerPcs, setHargaKulakanPerPcs] = useState('');
-  const [savingRestock, setSavingRestock] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<MenuItem | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -343,7 +308,7 @@ export function MenuPage({
     setRecipeRows(
       existingRecipes
         .map((r) => {
-          const b = findBahanForRecipeRow(r, bahanBaku);
+          const b = findBahanForRecipe(r, bahanBaku);
           if (!b) return null;
           return {
             bahanId: b.id,
@@ -422,13 +387,6 @@ export function MenuPage({
     } finally {
       setSavingQuickAddon(false);
     }
-  };
-
-  const openRestockModal = (menu: MenuItem) => {
-    setRestockTarget(menu);
-    setTambahStokMenu('');
-    setCatatKasKulakan(false);
-    setHargaKulakanPerPcs(String(menu.hpp ?? 0));
   };
 
   const draftRecipeMetrics = useMemo(() => {
@@ -971,61 +929,6 @@ export function MenuPage({
     }
   };
 
-  const handleSaveRestockMenu = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!restockTarget) return;
-
-    const qty = Math.max(0, Number(tambahStokMenu) || 0);
-    if (qty <= 0) {
-      onNotify('error', 'Jumlah tambahan stok harus lebih dari 0.');
-      return;
-    }
-
-    setSavingRestock(true);
-    try {
-      const actionCloudId = generateCloudId();
-      await sesuaikanStokMenu({
-        userId,
-        menuId: restockTarget.id,
-        delta: qty,
-        cloudId: actionCloudId,
-        keterangan: `Restock kulakan produk jadi "${restockTarget.nama}" dari Web Backoffice`,
-      });
-
-      if (catatKasKulakan) {
-        const unitCost = Math.max(0, Number(hargaKulakanPerPcs) || 0);
-        const totalExpense = Math.round(qty * unitCost);
-        if (totalExpense > 0) {
-          try {
-            await catatPengeluaranKas({
-              userId,
-              kategori: 'BAHAN',
-              keterangan: `Kulakan ${restockTarget.nama} (+${formatNumber(qty)} pcs)`,
-              jumlah: totalExpense,
-              oleh: 'Owner (Backoffice)',
-              waktu: Date.now(),
-              cloudId: generateCloudId(),
-            });
-          } catch (kasErr: unknown) {
-            const kasMsg = getErrorMessage(kasErr, 'Gagal mencatat pengeluaran kas kulakan.');
-            onNotify('info', `Stok menu bertambah, namun catatan kas belum tersimpan: ${kasMsg}`);
-          }
-        }
-      }
-
-      await onRefresh();
-      onNotify(
-        'success',
-        `Stok "${restockTarget.nama}" berhasil ditambah +${formatNumber(qty)} pcs secara atomik.`
-      );
-      setRestockTarget(null);
-    } catch (err: unknown) {
-      onNotify('error', getErrorMessage(err, 'Gagal menambah stok produk jadi.'));
-    } finally {
-      setSavingRestock(false);
-    }
-  };
-
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     setDeleting(true);
@@ -1059,7 +962,7 @@ export function MenuPage({
             Manajemen Menu &amp; Kategori
           </h1>
           <p className="text-sm text-[#475569] mt-1">
-            Kelola daftar menu, kategori, resep racikan, add-on, dan stok produk jadi yang tersinkron ke kasir Android.
+            Kelola daftar menu, kategori, resep racikan, dan add-on dengan estimasi porsi siap jual otomatis dari stok bahan baku.
           </p>
         </div>
 
@@ -1103,6 +1006,27 @@ export function MenuPage({
         </div>
       </div>
 
+      {/* Info Banner: Restock terpusat di Stok & Bahan Baku */}
+      <div className="bg-[#E8F7FE]/70 border border-[#CBEAF9] rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-2.5 text-[#0F172A]">
+          <Package className="w-4 h-4 text-[#0077AD] shrink-0" />
+          <span>
+            Status ketersediaan &amp; estimasi porsi siap jual dihitung otomatis dari resep bahan baku. Seluruh penambahan stok (restock) &amp; stock opname dilakukan terpusat di tab{' '}
+            <span className="font-semibold text-[#0077AD]">Stok &amp; Bahan Baku</span>.
+          </span>
+        </div>
+        {onNavigateToInventory && (
+          <button
+            type="button"
+            onClick={onNavigateToInventory}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-[#F4F8FB] text-[#0077AD] border border-[#CBD9E6] font-semibold rounded-lg transition-colors whitespace-nowrap self-start sm:self-auto shrink-0"
+          >
+            <span>Buka Stok &amp; Bahan Baku</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+
       {/* Negative Stock Warning Card */}
       {negativeStockMenus.length > 0 && (
         <div
@@ -1117,7 +1041,7 @@ export function MenuPage({
             {negativeStockMenus.map((menu) => (
               <li key={menu.id} className="leading-relaxed">
                 Peringatan Selisih Offline: Stok <span className="font-semibold">{menu.nama}</span> minus (
-                <span className="font-mono font-bold">{formatNumber(menu.stok_langsung)}</span>). Harap cek fisik barang atau sesuaikan stok.
+                <span className="font-mono font-bold">{formatNumber(menu.stok_langsung)}</span>). Harap cek fisik barang atau lakukan penyesuaian di tab Stok &amp; Bahan Baku.
               </li>
             ))}
           </ul>
@@ -1177,7 +1101,7 @@ export function MenuPage({
                 <th className="py-3.5 px-4 text-right whitespace-nowrap">Harga Jual</th>
                 <th className="py-3.5 px-4 text-right whitespace-nowrap">HPP / Modal</th>
                 <th className="py-3.5 px-4 text-right whitespace-nowrap">Margin</th>
-                <th className="py-3.5 px-4 whitespace-nowrap">Tipe &amp; Stok</th>
+                <th className="py-3.5 px-4 whitespace-nowrap">Ketersediaan &amp; Stok</th>
                 <th className="py-3.5 px-5 text-right whitespace-nowrap">Aksi</th>
               </tr>
             </thead>
@@ -1221,23 +1145,14 @@ export function MenuPage({
               ) : (
                 filteredMenus.map((menu) => {
                   const hargaJual = Number(menu.harga_jual ?? 0);
-                  const menuRecipes = getRecipesForMenu(menu, resepMenu);
-                  const resolvedRecipeItems = menuRecipes
-                    .map((r) => {
-                      const bahan = findBahanForRecipeRow(r, bahanBaku);
-                      const qty = Number(r.jumlah ?? r.jumlah_pakai ?? r.takaran ?? 0);
-                      if (!bahan || !Number.isFinite(qty) || qty <= 0) return null;
-                      return { bahan, qty };
-                    })
-                    .filter((item): item is { bahan: BahanBaku; qty: number } => Boolean(item));
-                  const recipeMetrics = computeRecipeMetrics(resolvedRecipeItems);
+                  const availability = computeMenuAvailability(menu, resepMenu, bahanBaku);
                   const hpp =
-                    !menu.is_produk_jadi && recipeMetrics.hasValidIngredients
-                      ? recipeMetrics.totalHpp
+                    availability.isRacikan && availability.hasRecipe
+                      ? availability.totalHppFromRecipe
                       : Number(menu.hpp ?? 0);
                   const margin = hargaJual - hpp;
                   const marginPct = hargaJual > 0 ? (margin / hargaJual) * 100 : 0;
-                  const recipeCount = menuRecipes.length;
+                  const recipeCount = availability.recipeCount;
                   const addonCount = menuAddOns.filter(
                     (ref) =>
                       ref.menu_id === menu.id ||
@@ -1246,6 +1161,12 @@ export function MenuPage({
                         menu.local_id !== undefined &&
                         ref.menu_local_id === menu.local_id)
                   ).length;
+
+                  const isEmpty = availability.hasStockLimit && availability.rawStock <= 0;
+                  const isThin =
+                    availability.hasStockLimit &&
+                    availability.rawStock > 0 &&
+                    availability.stokAktual <= 5;
 
                   return (
                     <tr key={menu.id} className="hover:bg-[#F4F8FB] transition-colors">
@@ -1265,7 +1186,7 @@ export function MenuPage({
                       </td>
                       <td className="py-3.5 px-4 text-right font-mono tabular-nums text-[#475569] whitespace-nowrap">
                         <span>{formatRupiah(hpp)}</span>
-                        {!menu.is_produk_jadi && recipeMetrics.hasValidIngredients && (
+                        {availability.isRacikan && availability.hasRecipe && (
                           <span className="block text-[10px] text-[#0077AD]">otomatis resep</span>
                         )}
                       </td>
@@ -1282,60 +1203,68 @@ export function MenuPage({
                         </span>
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap text-xs">
-                        {menu.is_produk_jadi ? (
-                          <span className="text-[#0F172A] font-medium">
-                            Produk Jadi ·{' '}
-                            <span
-                              className={`font-mono font-semibold ${
-                                Number(menu.stok_langsung ?? 0) <= 5
-                                  ? 'text-red-600'
-                                  : 'text-[#0077AD]'
-                              }`}
-                            >
-                              {formatNumber(menu.stok_langsung)} pcs
-                            </span>
-                          </span>
-                        ) : recipeMetrics.hasValidIngredients ? (
-                          <div className="space-y-0.5">
-                            <span className="text-[#0F172A] font-medium block">
-                              Racikan ({recipeCount} bahan) ·{' '}
+                        {!availability.isRacikan ? (
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
                               <span
-                                className={`font-mono font-semibold ${
-                                  recipeMetrics.estimatedPortions <= 5
-                                    ? 'text-red-600'
-                                    : 'text-[#0077AD]'
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${
+                                  isEmpty
+                                    ? 'bg-red-50 border-red-200 text-red-700'
+                                    : isThin
+                                      ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                      : 'bg-emerald-50 border-emerald-200 text-emerald-700'
                                 }`}
                               >
-                                {formatNumber(recipeMetrics.estimatedPortions)} porsi
+                                {isEmpty ? 'Habis' : isThin ? 'Stok Menipis' : 'Tersedia'}
                               </span>
-                            </span>
-                            {recipeMetrics.limitingBahan && (
+                              <span className="text-[#0F172A] font-medium">
+                                Produk Jadi ·{' '}
+                                <span className="font-mono font-semibold text-[#0077AD]">
+                                  {formatNumber(availability.rawStock)} pcs
+                                </span>
+                              </span>
+                            </div>
+                          </div>
+                        ) : availability.hasRecipe ? (
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${
+                                  isEmpty
+                                    ? 'bg-red-50 border-red-200 text-red-700'
+                                    : isThin
+                                      ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                      : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                }`}
+                              >
+                                {isEmpty ? 'Habis' : isThin ? 'Stok Tipis' : 'Siap Jual'}
+                              </span>
+                              <span className="text-[#0F172A] font-medium">
+                                Racikan ({recipeCount} bahan) ·{' '}
+                                <span className="font-mono font-semibold text-[#0077AD]">
+                                  {formatNumber(availability.stokAktual)} porsi
+                                </span>
+                              </span>
+                            </div>
+                            {availability.limitingBahan && (
                               <span className="text-[11px] text-[#64748B] block">
-                                Pembatas: {recipeMetrics.limitingBahan.nama} (
-                                {formatNumber(recipeMetrics.limitingBahan.stok)}{' '}
-                                {recipeMetrics.limitingBahan.satuan})
+                                Pembatas: {availability.limitingBahan.nama} (
+                                {formatNumber(availability.limitingBahan.stok)}{' '}
+                                {availability.limitingBahan.satuan})
                               </span>
                             )}
                           </div>
                         ) : (
-                          <span className="text-amber-700 font-medium">
-                            Racikan · Belum ada resep
-                          </span>
+                          <div className="flex items-center gap-2">
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold bg-amber-50 border-amber-200 text-amber-800">
+                              Belum Ada Resep
+                            </span>
+                            <span className="text-[#64748B]">Racikan · Siap Jual</span>
+                          </div>
                         )}
                       </td>
                       <td className="py-3.5 px-5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
-                          {menu.is_produk_jadi && (
-                            <button
-                              type="button"
-                              onClick={() => openRestockModal(menu)}
-                              title="Tambah stok kulakan secara atomik"
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-lg transition-colors"
-                            >
-                              <ArrowUpCircle className="w-3.5 h-3.5" />
-                              Restock
-                            </button>
-                          )}
                           <button
                             type="button"
                             onClick={() => openEditModal(menu)}
@@ -1670,6 +1599,9 @@ export function MenuPage({
                       placeholder="0"
                       className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                     />
+                    <p className="text-[11px] text-[#64748B] mt-1">
+                      Untuk restock kulakan atau stock opname rutin, gunakan tab <span className="font-semibold text-[#0077AD]">Stok &amp; Bahan Baku</span>.
+                    </p>
                   </div>
                 ) : (
                   <div
@@ -2149,113 +2081,6 @@ export function MenuPage({
                 )}
               </div>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Restock Produk Jadi Modal */}
-      {restockTarget && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="restock-menu-modal-title"
-        >
-          <div className="w-full max-w-md bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden">
-            <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-[#E6EEF5]">
-              <div>
-                <h2 id="restock-menu-modal-title" className="text-lg font-bold text-[#0F172A]">
-                  Restock Produk Jadi
-                </h2>
-                <p className="text-xs text-[#475569] mt-0.5">{restockTarget.nama}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setRestockTarget(null)}
-                disabled={savingRestock}
-                aria-label="Tutup form restock produk jadi"
-                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB] transition-colors"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveRestockMenu}>
-              <div className="p-6 space-y-4">
-                <div className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] flex items-center justify-between text-xs">
-                  <span className="text-[#64748B]">Stok Terakhir di Server</span>
-                  <span className="font-mono font-semibold text-[#0F172A] text-sm">
-                    {formatNumber(restockTarget.stok_langsung)} pcs
-                  </span>
-                </div>
-
-                <div>
-                  <label htmlFor="restock-menu-qty" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                    Tambah Stok Kulakan (Pcs)
-                  </label>
-                  <input
-                    id="restock-menu-qty"
-                    type="number"
-                    min="1"
-                    step="any"
-                    required
-                    value={tambahStokMenu}
-                    onChange={(e) => setTambahStokMenu(e.target.value)}
-                    placeholder="Contoh: 24"
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  />
-                </div>
-
-                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={catatKasKulakan}
-                    onChange={(e) => setCatatKasKulakan(e.target.checked)}
-                    className="mt-0.5 rounded border-[#CBD9E6] text-[#00A2E8] focus:ring-[#00A2E8]"
-                  />
-                  <span className="text-xs text-[#475569] leading-relaxed">
-                    Catat juga sebagai <span className="font-semibold text-[#0F172A]">Pengeluaran Kas Kulakan</span> (otomatis menyertakan <code className="font-mono">cloud_id</code> &amp; <code className="font-mono">local_id</code>).
-                  </span>
-                </label>
-
-                {catatKasKulakan && (
-                  <div>
-                    <label htmlFor="restock-menu-cost" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                      Harga Beli per Pcs (Rp)
-                    </label>
-                    <input
-                      id="restock-menu-cost"
-                      type="number"
-                      min="0"
-                      step="1"
-                      required
-                      value={hargaKulakanPerPcs}
-                      onChange={(e) => setHargaKulakanPerPcs(e.target.value)}
-                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                    />
-                  </div>
-                )}
-              </div>
-
-              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setRestockTarget(null)}
-                  disabled={savingRestock}
-                  className="px-4 py-2 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD9E6] rounded-xl hover:bg-[#F4F8FB] transition-colors"
-                >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingRestock}
-                  className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors disabled:opacity-60"
-                >
-                  {savingRestock && <Loader2 className="w-4 h-4 animate-spin" />}
-                  Simpan Restock
-                </button>
-              </div>
-            </form>
           </div>
         </div>
       )}
