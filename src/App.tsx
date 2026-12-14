@@ -18,6 +18,7 @@ import {
   getExpensePaymentMethod,
   isMenuAvailable,
   normalizeBahanBakuFields,
+  normalizeBahanKategori,
   supabase,
   type AddOn,
   type BahanBaku,
@@ -99,6 +100,7 @@ function resolvePublicOnlineMenuRoute(): PublicOnlineMenuRoute | null {
 
 const normalizeBahanBaku = (b: BahanBaku): BahanBaku => ({
   ...b,
+  kategori: normalizeBahanKategori(b.kategori),
   harga_modal_satuan: Number(b.harga_modal_satuan ?? b.harga_beli_per_satuan ?? 0),
   ...normalizeBahanBakuFields(b),
 });

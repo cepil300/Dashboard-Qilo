@@ -21,8 +21,10 @@ import {
 } from 'lucide-react';
 import {
   adaptiveMutate,
+  BAHAN_BAKU_CATEGORIES,
   catatPengeluaranKas,
   catatWasteLog,
+  DEFAULT_BAHAN_KATEGORI,
   deleteByForeignKeys,
   deleteRecord,
   generateCloudId,
@@ -32,6 +34,7 @@ import {
   insertLogStok,
   isMenuAvailable,
   normalizeBahanBakuFields,
+  normalizeBahanKategori,
   sesuaikanStokBahan,
   sesuaikanStokMenu,
   supabase,
@@ -86,6 +89,7 @@ interface BahanFormState {
   cloud_id: string | null;
   local_id: number | null;
   nama: string;
+  kategori: string;
   satuan: string;
   pakai_kemasan: boolean;
   nama_kemasan: string;
@@ -103,6 +107,7 @@ const EMPTY_BAHAN: BahanFormState = {
   cloud_id: null,
   local_id: null,
   nama: '',
+  kategori: DEFAULT_BAHAN_KATEGORI,
   satuan: 'gram',
   pakai_kemasan: false,
   nama_kemasan: '',
@@ -333,6 +338,7 @@ export function InventoryPage({
   const [activeSubTab, setActiveSubTab] = useState<InventorySubTab>('bahan');
   const [searchQuery, setSearchQuery] = useState('');
   const [stockFilter, setStockFilter] = useState<StockFilterMode>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
 
   // Direct log_stok & waste_log state for Mutasi tab (synced with Supabase & parent props)
   const [remoteLogs, setRemoteLogs] = useState<LogStok[] | null>(null);
@@ -605,6 +611,24 @@ export function InventoryPage({
     };
   }, [produkJadiMenus]);
 
+  const bahanCategorySummary = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const cat of BAHAN_BAKU_CATEGORIES) {
+      counts.set(cat, 0);
+    }
+    for (const item of bahanBaku) {
+      const cat = normalizeBahanKategori(item.kategori);
+      counts.set(cat, (counts.get(cat) ?? 0) + 1);
+    }
+    const extraCategories = Array.from(counts.keys()).filter(
+      (cat) => !(BAHAN_BAKU_CATEGORIES as readonly string[]).includes(cat)
+    );
+    return {
+      counts,
+      options: [...BAHAN_BAKU_CATEGORIES, ...extraCategories],
+    };
+  }, [bahanBaku]);
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return bahanBaku.filter((item) => {
@@ -612,14 +636,18 @@ export function InventoryPage({
       if (stockFilter === 'low' && !isBahanLowOnly(item)) return false;
       if (stockFilter === 'empty' && !isBahanEmptyOrMinus(item)) return false;
 
+      const kategori = normalizeBahanKategori(item.kategori);
+      if (categoryFilter !== 'ALL' && kategori !== categoryFilter) return false;
+
       if (!q) return true;
       return (
         (item.nama || '').toLowerCase().includes(q) ||
+        kategori.toLowerCase().includes(q) ||
         (item.satuan || '').toLowerCase().includes(q) ||
         (item.pakai_kemasan && (item.nama_kemasan || '').toLowerCase().includes(q))
       );
     });
-  }, [bahanBaku, searchQuery, stockFilter]);
+  }, [bahanBaku, searchQuery, stockFilter, categoryFilter]);
 
   const filteredProdukJadi = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1063,6 +1091,7 @@ export function InventoryPage({
     const headers = [
       'Tipe Item',
       'Nama Item',
+      'Kategori',
       'Sisa Stok',
       'Satuan',
       'Batas Minimum',
@@ -1077,6 +1106,7 @@ export function InventoryPage({
       const stok = Number(item.stok ?? 0);
       const modal = Number(item.harga_modal_satuan ?? 0);
       const threshold = getBahanThreshold(item);
+      const kategori = normalizeBahanKategori(item.kategori);
       const kemasanInfo =
         item.pakai_kemasan && item.isi_per_kemasan > 1
           ? `1 ${item.nama_kemasan || 'Kemasan'} = ${formatNumber(item.isi_per_kemasan)} ${item.satuan}`
@@ -1092,6 +1122,7 @@ export function InventoryPage({
       rows.push([
         'Bahan Baku',
         item.nama,
+        kategori,
         stok,
         item.satuan || 'unit',
         threshold,
@@ -1116,6 +1147,7 @@ export function InventoryPage({
       rows.push([
         'Produk Jadi',
         m.nama,
+        m.kategori || 'Produk Jadi',
         stok,
         'pcs',
         5,
@@ -1222,6 +1254,7 @@ export function InventoryPage({
       cloud_id: item.cloud_id ?? null,
       local_id: item.local_id ?? null,
       nama: item.nama || '',
+      kategori: normalizeBahanKategori(item.kategori),
       satuan: item.satuan || 'gram',
       pakai_kemasan: normalizedPkg.pakai_kemasan,
       nama_kemasan: normalizedPkg.pakai_kemasan ? normalizedPkg.nama_kemasan : '',
@@ -1337,6 +1370,7 @@ export function InventoryPage({
   const handleSaveBahan = async (e: FormEvent) => {
     e.preventDefault();
     const nama = form.nama.trim();
+    const kategori = normalizeBahanKategori(form.kategori);
     const satuan = form.satuan.trim() || 'pcs';
 
     if (!nama) {
@@ -1375,6 +1409,7 @@ export function InventoryPage({
           cloud_id: cloudId,
           local_id: localId,
           nama,
+          kategori,
           satuan,
           harga_modal_satuan: hargaModal,
           pakai_kemasan: pkgFields.pakai_kemasan,
@@ -1416,6 +1451,7 @@ export function InventoryPage({
           local_id: localId,
           user_id: userId,
           nama,
+          kategori,
           satuan,
           stok,
           harga_modal_satuan: hargaModal,
@@ -2404,64 +2440,99 @@ export function InventoryPage({
       {/* TAB 1: STOCK BAHAN BAKU */}
       {activeSubTab === 'bahan' && (
         <div className="space-y-4">
-          {/* Search & Quick Critical Filters */}
-          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="relative flex-1 max-w-md">
-              <Search className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari nama bahan baku, satuan, atau kemasan..."
-                className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-              />
+          {/* Search, Stock Filters & Category Filters */}
+          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-4 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="relative flex-1 max-w-md">
+                <Search className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Cari nama bahan baku, kategori, satuan, atau kemasan..."
+                  className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl self-start lg:self-auto">
+                <button
+                  type="button"
+                  onClick={() => setStockFilter('all')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    stockFilter === 'all'
+                      ? 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
+                      : 'text-[#475569] hover:text-[#0F172A]'
+                  }`}
+                >
+                  Semua ({summary.totalItems})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStockFilter('low')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    stockFilter === 'low'
+                      ? 'bg-amber-600 text-white'
+                      : 'text-[#475569] hover:text-amber-700'
+                  }`}
+                >
+                  Stok Menipis ({summary.lowOnlyCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStockFilter('empty')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    stockFilter === 'empty'
+                      ? 'bg-red-600 text-white'
+                      : 'text-[#475569] hover:text-red-700'
+                  }`}
+                >
+                  Habis / Minus ({summary.emptyCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStockFilter('critical')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    stockFilter === 'critical'
+                      ? 'bg-[#00A2E8] text-white'
+                      : 'text-[#475569] hover:text-[#0F172A]'
+                  }`}
+                >
+                  Menipis &amp; Habis ({summary.criticalCount})
+                </button>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl self-start lg:self-auto">
+            <div className="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-[#E6EEF5]">
+              <span className="text-xs font-semibold text-[#64748B] mr-1">Kategori:</span>
               <button
                 type="button"
-                onClick={() => setStockFilter('all')}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                  stockFilter === 'all'
-                    ? 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
-                    : 'text-[#475569] hover:text-[#0F172A]'
+                onClick={() => setCategoryFilter('ALL')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap ${
+                  categoryFilter === 'ALL'
+                    ? 'bg-[#00A2E8] text-white border-[#00A2E8]'
+                    : 'bg-[#F4F8FB] text-[#475569] border-[#DCE7F0] hover:text-[#0F172A] hover:border-[#B6CFE3]'
                 }`}
               >
-                Semua ({summary.totalItems})
+                Semua ({bahanBaku.length})
               </button>
-              <button
-                type="button"
-                onClick={() => setStockFilter('low')}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                  stockFilter === 'low'
-                    ? 'bg-amber-600 text-white'
-                    : 'text-[#475569] hover:text-amber-700'
-                }`}
-              >
-                Stok Menipis ({summary.lowOnlyCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => setStockFilter('empty')}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                  stockFilter === 'empty'
-                    ? 'bg-red-600 text-white'
-                    : 'text-[#475569] hover:text-red-700'
-                }`}
-              >
-                Habis / Minus ({summary.emptyCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => setStockFilter('critical')}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                  stockFilter === 'critical'
-                    ? 'bg-[#00A2E8] text-white'
-                    : 'text-[#475569] hover:text-[#0F172A]'
-                }`}
-              >
-                Menipis &amp; Habis ({summary.criticalCount})
-              </button>
+              {bahanCategorySummary.options.map((cat) => {
+                const count = bahanCategorySummary.counts.get(cat) ?? 0;
+                const active = categoryFilter === cat;
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setCategoryFilter(cat)}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-[#00A2E8] text-white border-[#00A2E8]'
+                        : 'bg-[#F4F8FB] text-[#475569] border-[#DCE7F0] hover:text-[#0F172A] hover:border-[#B6CFE3]'
+                    }`}
+                  >
+                    {cat} ({count})
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -2527,6 +2598,7 @@ export function InventoryPage({
                       const isEmpty = stok === 0;
                       const isLow = stok > 0 && stok <= threshold;
                       const pkg = normalizeBahanBakuFields(item);
+                      const kategori = normalizeBahanKategori(item.kategori);
                       const showPkgInfo = pkg.pakai_kemasan && pkg.isi_per_kemasan > 1;
                       const sisaKemasan = (stok / pkg.isi_per_kemasan).toFixed(1);
 
@@ -2534,9 +2606,14 @@ export function InventoryPage({
                         <tr key={item.id} className="hover:bg-[#F4F8FB] transition-colors">
                           <td className="py-3.5 px-5 font-semibold text-[#0F172A] whitespace-nowrap">
                             <div>{item.nama}</div>
-                            <span className="text-[11px] font-normal text-[#64748B]">
-                              Batas min: &gt; {formatNumber(threshold)} {item.satuan}
-                            </span>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#E8F7FE] border border-[#CBEAF9] text-[11px] font-semibold text-[#0077AD]">
+                                {kategori}
+                              </span>
+                              <span className="text-[11px] font-normal text-[#64748B]">
+                                Batas min: &gt; {formatNumber(threshold)} {item.satuan}
+                              </span>
+                            </div>
                           </td>
                           <td className="py-3.5 px-4 whitespace-nowrap">
                             <div className="flex flex-wrap items-center gap-2">
@@ -3754,6 +3831,31 @@ export function InventoryPage({
                       ))}
                     </datalist>
                   </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="bahan-kategori"
+                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                  >
+                    Kategori Bahan Baku
+                  </label>
+                  <select
+                    id="bahan-kategori"
+                    value={form.kategori}
+                    onChange={(e) => setForm((f) => ({ ...f, kategori: e.target.value }))}
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-medium text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  >
+                    {BAHAN_BAKU_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                    {form.kategori &&
+                      !(BAHAN_BAKU_CATEGORIES as readonly string[]).includes(form.kategori) && (
+                        <option value={form.kategori}>{form.kategori}</option>
+                      )}
+                  </select>
                 </div>
 
                 {/* Toggle Switch: Beli per Kemasan */}

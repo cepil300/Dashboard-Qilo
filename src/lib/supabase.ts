@@ -201,12 +201,30 @@ export function isMenuAvailable(
   return menu.aktif !== false;
 }
 
+export const BAHAN_BAKU_CATEGORIES = [
+  'Bahan Utama',
+  'Pemanis',
+  'Syrup & Saus',
+  'Bubuk Minuman',
+  'Pendukung & Cup',
+] as const;
+
+export type BahanBakuCategory = (typeof BAHAN_BAKU_CATEGORIES)[number];
+
+export const DEFAULT_BAHAN_KATEGORI: BahanBakuCategory = 'Bahan Utama';
+
+export function normalizeBahanKategori(kategori?: string | null): string {
+  const trimmed = (kategori ?? '').trim();
+  return trimmed || DEFAULT_BAHAN_KATEGORI;
+}
+
 export interface BahanBaku {
   id: string;
   cloud_id?: string | null;
   local_id?: number | null;
   user_id: string;
   nama: string;
+  kategori?: string | null;
   satuan: string;
   stok: number;
   stok_minimum?: number | null;
