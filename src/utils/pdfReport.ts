@@ -10,6 +10,7 @@ import {
   formatDateTime,
   formatNumber,
   formatRupiah,
+  formatSignedRupiah,
   getSortableTimeMs,
   normalizePaymentMethodCategory,
   normalizeTimestamp,
@@ -140,8 +141,10 @@ export function generateFinancialPdfReport(params: GenerateFinancialPdfParams): 
   let diskon = 0;
   let pajak = 0;
   let service = 0;
+  let pembulatan = 0;
   let omzet = 0;
   let hpp = 0;
+  let labaKotor = 0;
 
   let cashTxCount = 0;
   let cashIn = 0;
@@ -158,8 +161,10 @@ export function generateFinancialPdfReport(params: GenerateFinancialPdfParams): 
     diskon += fin.diskon;
     pajak += fin.pajak;
     service += fin.service;
+    pembulatan += fin.pembulatanRupiah;
     omzet += fin.totalBayar;
     hpp += fin.totalHpp;
+    labaKotor += fin.labaKotor;
 
     const methodCat = normalizePaymentMethodCategory(trx.metode_bayar);
     if (methodCat === 'Tunai') {
@@ -177,8 +182,9 @@ export function generateFinancialPdfReport(params: GenerateFinancialPdfParams): 
     }
   }
 
-  const labaKotor = omzet - hpp;
-  const grossMarginPct = omzet > 0 ? (labaKotor / omzet) * 100 : 0;
+  const netProductSales = subtotal - diskon;
+  const grossMarginBase = netProductSales > 0 ? netProductSales : omzet;
+  const grossMarginPct = grossMarginBase > 0 ? (labaKotor / grossMarginBase) * 100 : 0;
 
   const sortedExpenses = [...params.pengeluaranKas].sort(
     (a, b) =>
@@ -266,6 +272,9 @@ export function generateFinancialPdfReport(params: GenerateFinancialPdfParams): 
   ];
   if (pajak + service > 0) {
     summaryRows.push(['Pajak & Service Charge', `+${formatRupiah(pajak + service)}`]);
+  }
+  if (pembulatan !== 0) {
+    summaryRows.push(['Selisih Pembulatan Tunai', formatSignedRupiah(pembulatan)]);
   }
   summaryRows.push(
     ['Omzet Bersih (Setelah Diskon)', formatRupiah(omzet), true],
@@ -477,6 +486,7 @@ export function generateFinancialPdfReport(params: GenerateFinancialPdfParams): 
         formatPaymentLabel(trx.metode_bayar),
         formatRupiah(fin.subtotal),
         fin.diskon > 0 ? `-${formatRupiah(fin.diskon)}` : '-',
+        fin.pembulatanRupiah !== 0 ? formatSignedRupiah(fin.pembulatanRupiah) : '-',
         formatRupiah(fin.totalBayar),
         formatRupiah(fin.labaKotor),
       ];
@@ -488,7 +498,7 @@ export function generateFinancialPdfReport(params: GenerateFinancialPdfParams): 
       theme: 'striped',
       showHead: 'everyPage',
       rowPageBreak: 'avoid',
-      head: [['No. Order', 'Waktu', 'Kasir', 'Metode', 'Subtotal', 'Diskon', 'Total Bayar', 'Profit']],
+      head: [['No. Order', 'Waktu', 'Kasir', 'Metode', 'Subtotal', 'Diskon', 'Pembulatan', 'Total Bayar', 'Profit']],
       body: trxBody,
       foot: [
         [
@@ -498,14 +508,15 @@ export function generateFinancialPdfReport(params: GenerateFinancialPdfParams): 
           '',
           formatRupiah(subtotal),
           diskon > 0 ? `-${formatRupiah(diskon)}` : formatRupiah(0),
+          pembulatan !== 0 ? formatSignedRupiah(pembulatan) : formatRupiah(0),
           formatRupiah(omzet),
           formatRupiah(labaKotor),
         ],
       ],
       styles: {
         font: 'helvetica',
-        fontSize: 7.4,
-        cellPadding: { top: 1.8, right: 2, bottom: 1.8, left: 2 },
+        fontSize: 7.1,
+        cellPadding: { top: 1.7, right: 1.6, bottom: 1.7, left: 1.6 },
         textColor: [30, 41, 59],
         lineColor: [226, 232, 240],
         lineWidth: 0.15,
@@ -515,7 +526,7 @@ export function generateFinancialPdfReport(params: GenerateFinancialPdfParams): 
         fillColor: [30, 41, 59],
         textColor: [255, 255, 255],
         fontStyle: 'bold',
-        fontSize: 7.5,
+        fontSize: 7.2,
       },
       alternateRowStyles: {
         fillColor: [248, 250, 252],
@@ -524,17 +535,18 @@ export function generateFinancialPdfReport(params: GenerateFinancialPdfParams): 
         fillColor: [241, 245, 249],
         textColor: [15, 23, 42],
         fontStyle: 'bold',
-        fontSize: 7.5,
+        fontSize: 7.2,
       },
       columnStyles: {
-        0: { cellWidth: 22 },
-        1: { cellWidth: 25 },
-        2: { cellWidth: 23 },
-        3: { cellWidth: 16 },
-        4: { cellWidth: 24, halign: 'right' },
-        5: { cellWidth: 22, halign: 'right' },
-        6: { cellWidth: 25, halign: 'right', fontStyle: 'bold' },
-        7: { cellWidth: 25, halign: 'right' },
+        0: { cellWidth: 20 },
+        1: { cellWidth: 23 },
+        2: { cellWidth: 20 },
+        3: { cellWidth: 14 },
+        4: { cellWidth: 21, halign: 'right' },
+        5: { cellWidth: 19, halign: 'right' },
+        6: { cellWidth: 20, halign: 'right' },
+        7: { cellWidth: 23, halign: 'right', fontStyle: 'bold' },
+        8: { cellWidth: 22, halign: 'right' },
       },
     });
 

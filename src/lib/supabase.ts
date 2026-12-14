@@ -127,6 +127,8 @@ export interface Profile {
   pin_owner?: string | null;
   pertanyaan_keamanan?: string | null;
   jawaban_keamanan?: string | null;
+  cash_rounding_step?: 0 | 100 | 500 | null;
+  cash_rounding_mode?: 'NEAREST' | 'DOWN' | 'UP' | null;
   updated_at: string | null;
 }
 
@@ -332,6 +334,7 @@ export interface Transaksi {
   pajak?: number | null;
   service?: number | null;
   service_charge?: number | null;
+  pembulatan_rupiah?: number | null;
   total?: number | null;
   total_bayar: number;
   total_hpp: number;

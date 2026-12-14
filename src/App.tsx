@@ -133,16 +133,25 @@ const normalizeMenuItem = (m: MenuItem, cats: Kategori[]): MenuItem => {
 
 const normalizeTransaksi = (t: Transaksi): Transaksi => {
   const resolvedTotal = Number(t.total_bayar ?? t.total ?? 0);
+  const resolvedDiskon = Math.max(0, Number(t.diskon ?? 0));
+  const resolvedPajak = Number(t.pajak ?? 0);
+  const resolvedService = Number(t.service ?? t.service_charge ?? 0);
+  const rawPembulatan = Number(t.pembulatan_rupiah ?? 0);
+  const resolvedPembulatan = Number.isFinite(rawPembulatan) ? rawPembulatan : 0;
   const rawSubtotal = Number(t.subtotal ?? 0);
-  const fallbackTotal = Number(t.total ?? t.total_bayar ?? 0);
+  const fallbackSubtotal = Math.max(
+    0,
+    resolvedTotal - resolvedPajak - resolvedService - resolvedPembulatan + resolvedDiskon
+  );
   return {
     ...t,
     nomor_struk: t.nomor_struk ?? '',
     tanggal: Number(t.tanggal ?? t.waktu ?? 0),
-    subtotal: rawSubtotal > 0 ? rawSubtotal : fallbackTotal,
-    diskon: Math.max(0, Number(t.diskon ?? 0)),
+    subtotal: rawSubtotal > 0 ? rawSubtotal : fallbackSubtotal,
+    diskon: resolvedDiskon,
     keterangan_diskon: t.keterangan_diskon?.trim() || null,
-    service: Number(t.service ?? t.service_charge ?? 0),
+    service: resolvedService,
+    pembulatan_rupiah: resolvedPembulatan,
     total_bayar: resolvedTotal,
     total_hpp: Number(t.total_hpp ?? t.total_modal ?? 0),
     metode_bayar: t.metode_bayar ?? t.metode_pembayaran ?? 'TUNAI',

@@ -29,6 +29,14 @@ export function formatRupiah(amount: number | null | undefined): string {
   return `${sign}Rp ${abs.toLocaleString('id-ID')}`;
 }
 
+export function formatSignedRupiah(amount: number | null | undefined): string {
+  const num = Number(amount ?? 0);
+  if (!Number.isFinite(num) || Math.round(num) === 0) return 'Rp 0';
+  const sign = num > 0 ? '+' : '-';
+  const abs = Math.round(Math.abs(num));
+  return `${sign}Rp ${abs.toLocaleString('id-ID')}`;
+}
+
 export function formatNumber(amount: number | null | undefined): string {
   const num = Number(amount ?? 0);
   if (!Number.isFinite(num)) return '0';
@@ -162,6 +170,7 @@ export function computeTransaksiFinancials(t: Transaksi): {
   keteranganDiskon: string;
   pajak: number;
   service: number;
+  pembulatanRupiah: number;
   totalBayar: number;
   totalHpp: number;
   labaKotor: number;
@@ -172,16 +181,22 @@ export function computeTransaksiFinancials(t: Transaksi): {
   const keteranganDiskon = (t.keterangan_diskon ?? '').trim();
   const pajak = Number(t.pajak ?? 0);
   const service = Number(t.service ?? t.service_charge ?? 0);
+  const rawPembulatan = Number(t.pembulatan_rupiah ?? 0);
+  const pembulatanRupiah = Number.isFinite(rawPembulatan) ? rawPembulatan : 0;
   const rawSubtotal = Number(t.subtotal ?? 0);
-  const fallbackTotal = Number(t.total ?? t.total_bayar ?? 0);
-  const subtotal = rawSubtotal > 0 ? rawSubtotal : fallbackTotal;
-  const labaKotor = t.is_void ? 0 : totalBayar - totalHpp;
+  const fallbackSubtotal = Math.max(
+    0,
+    totalBayar - pajak - service - pembulatanRupiah + diskon
+  );
+  const subtotal = rawSubtotal > 0 ? rawSubtotal : fallbackSubtotal;
+  const labaKotor = t.is_void ? 0 : subtotal - diskon - totalHpp;
   return {
     subtotal,
     diskon,
     keteranganDiskon,
     pajak,
     service,
+    pembulatanRupiah,
     totalBayar,
     totalHpp,
     labaKotor,

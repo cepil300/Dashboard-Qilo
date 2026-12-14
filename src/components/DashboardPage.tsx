@@ -65,6 +65,7 @@ import {
   formatNumber,
   formatRupiah,
   formatShortDateLabel,
+  formatSignedRupiah,
   getSortableTimeMs,
   normalizePaymentMethodCategory,
   normalizeTimestamp,
@@ -671,8 +672,11 @@ export function DashboardPage({
     let discountedCount = 0;
     let pajak = 0;
     let service = 0;
+    let pembulatanRupiah = 0;
+    let roundedCount = 0;
     let omzet = 0;
     let hpp = 0;
+    let labaKotor = 0;
     let activeCount = 0;
     let voidCount = 0;
 
@@ -688,11 +692,13 @@ export function DashboardPage({
       if (fin.diskon > 0) discountedCount += 1;
       pajak += fin.pajak;
       service += fin.service;
+      pembulatanRupiah += fin.pembulatanRupiah;
+      if (fin.pembulatanRupiah !== 0) roundedCount += 1;
       omzet += fin.totalBayar;
       hpp += fin.totalHpp;
+      labaKotor += fin.labaKotor;
     }
 
-    const labaKotor = omzet - hpp;
     let totalPengeluaran = 0;
     let totalPengeluaranCash = 0;
     let totalPengeluaranQris = 0;
@@ -715,6 +721,8 @@ export function DashboardPage({
       discountedCount,
       pajak,
       service,
+      pembulatanRupiah,
+      roundedCount,
       omzet,
       hpp,
       labaKotor,
@@ -1179,6 +1187,7 @@ export function DashboardPage({
       'Keterangan Diskon',
       'Pajak',
       'Service',
+      'Pembulatan Tunai',
       'Total Bayar',
       'Total HPP',
       'Laba Kotor',
@@ -1203,6 +1212,7 @@ export function DashboardPage({
         fin.keteranganDiskon || '-',
         fin.pajak,
         fin.service,
+        fin.pembulatanRupiah,
         fin.totalBayar,
         fin.totalHpp,
         fin.labaKotor,
@@ -2140,9 +2150,11 @@ export function DashboardPage({
             </p>
           )}
           <p className="mt-1.5 text-xs text-[#64748B]">
-            {metrics.omzet > 0
-              ? `Margin kotor ${((metrics.labaKotor / metrics.omzet) * 100).toFixed(1)}%`
-              : 'Total Omzet - Total HPP'}
+            {metrics.subtotal - metrics.diskon > 0
+              ? `Margin kotor ${((metrics.labaKotor / (metrics.subtotal - metrics.diskon)) * 100).toFixed(1)}%`
+              : metrics.omzet > 0
+                ? `Margin kotor ${((metrics.labaKotor / metrics.omzet) * 100).toFixed(1)}%`
+                : '(Subtotal - Diskon) - Total HPP'}
           </p>
         </div>
 
@@ -2713,6 +2725,25 @@ export function DashboardPage({
                       +{formatRupiah(metrics.pajak + metrics.service)}
                     </span>
                   </div>
+                  {(metrics.pembulatanRupiah !== 0 || metrics.roundedCount > 0) && (
+                    <div className="flex items-center justify-between text-[#475569]">
+                      <span>
+                        Selisih Pembulatan Tunai
+                        {metrics.roundedCount > 0 ? ` (${metrics.roundedCount} trx)` : ''}
+                      </span>
+                      <span
+                        className={`font-mono tabular-nums ${
+                          metrics.pembulatanRupiah > 0
+                            ? 'text-emerald-700'
+                            : metrics.pembulatanRupiah < 0
+                              ? 'text-red-600'
+                              : 'text-[#0F172A]'
+                        }`}
+                      >
+                        {formatSignedRupiah(metrics.pembulatanRupiah)}
+                      </span>
+                    </div>
+                  )}
                   <div className="pt-2 border-t border-[#E6EEF5] flex items-center justify-between font-semibold text-[#0F172A]">
                     <span>Total Omzet</span>
                     <span className="font-mono tabular-nums">
@@ -3712,6 +3743,11 @@ export function DashboardPage({
                                 Diskon -{formatRupiah(fin.diskon)}
                               </span>
                             )}
+                            {fin.pembulatanRupiah !== 0 && !trx.is_void && (
+                              <span className="block text-[11px] font-medium text-[#64748B] mt-0.5">
+                                Pembulatan {formatSignedRupiah(fin.pembulatanRupiah)}
+                              </span>
+                            )}
                           </td>
                           <td
                             className={`py-3 px-4 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
@@ -4345,6 +4381,20 @@ export function DashboardPage({
                     {formatRupiah(activeReceiptFin.labaKotor)}
                   </span>
                 </div>
+                {activeReceiptFin.pembulatanRupiah !== 0 && (
+                  <div className="flex items-center justify-between text-[#475569]">
+                    <span>Pembulatan Tunai</span>
+                    <span
+                      className={`font-mono tabular-nums font-medium ${
+                        activeReceiptFin.pembulatanRupiah > 0
+                          ? 'text-emerald-700'
+                          : 'text-red-600'
+                      }`}
+                    >
+                      {formatSignedRupiah(activeReceiptFin.pembulatanRupiah)}
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between pt-2 border-t border-dashed border-[#CBD9E6] text-base font-bold text-[#0F172A]">
                   <span>Total Bayar</span>
                   <span className="font-mono tabular-nums text-[#0077AD]">
