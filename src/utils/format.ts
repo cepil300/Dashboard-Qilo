@@ -361,8 +361,20 @@ export function getLowStockThreshold(satuan: string): number {
   return 10;
 }
 
-export function isLowStock(stok: number, satuan: string): boolean {
-  return Number(stok ?? 0) <= getLowStockThreshold(satuan);
+export function isLowStock(
+  stok: number,
+  satuan: string,
+  customThreshold?: number | null
+): boolean {
+  const parsedCustom = Number(customThreshold ?? NaN);
+  const threshold =
+    customThreshold !== undefined &&
+    customThreshold !== null &&
+    Number.isFinite(parsedCustom) &&
+    parsedCustom >= 0
+      ? parsedCustom
+      : getLowStockThreshold(satuan);
+  return Number(stok ?? 0) <= threshold;
 }
 
 export function downloadCsv(filename: string, headers: string[], rows: (string | number)[][]): void {

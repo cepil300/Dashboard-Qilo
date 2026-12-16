@@ -19,6 +19,7 @@ import {
   isMenuAvailable,
   normalizeBahanBakuFields,
   normalizeBahanKategori,
+  readBahanMinStockOverride,
   supabase,
   type AddOn,
   type BahanBaku,
@@ -98,12 +99,30 @@ function resolvePublicOnlineMenuRoute(): PublicOnlineMenuRoute | null {
   return null;
 }
 
-const normalizeBahanBaku = (b: BahanBaku): BahanBaku => ({
-  ...b,
-  kategori: normalizeBahanKategori(b.kategori),
-  harga_modal_satuan: Number(b.harga_modal_satuan ?? b.harga_beli_per_satuan ?? 0),
-  ...normalizeBahanBakuFields(b),
-});
+const normalizeBahanBaku = (b: BahanBaku): BahanBaku => {
+  const cloudMin =
+    b.stok_minimum !== undefined && b.stok_minimum !== null
+      ? Number(b.stok_minimum)
+      : b.min_stok !== undefined && b.min_stok !== null
+        ? Number(b.min_stok)
+        : null;
+  const fallbackMin =
+    cloudMin === null
+      ? readBahanMinStockOverride(b.user_id, {
+          id: b.id,
+          cloud_id: b.cloud_id,
+          local_id: b.local_id,
+        })
+      : null;
+
+  return {
+    ...b,
+    kategori: normalizeBahanKategori(b.kategori),
+    stok_minimum: cloudMin ?? fallbackMin,
+    harga_modal_satuan: Number(b.harga_modal_satuan ?? b.harga_beli_per_satuan ?? 0),
+    ...normalizeBahanBakuFields(b),
+  };
+};
 
 const normalizeMenuItem = (m: MenuItem, cats: Kategori[]): MenuItem => {
   const catName =
@@ -643,7 +662,8 @@ export default function App() {
   };
 
   const lowStockCount = useMemo(
-    () => bahanBaku.filter((b) => isLowStock(b.stok, b.satuan)).length,
+    () =>
+      bahanBaku.filter((b) => isLowStock(b.stok, b.satuan, b.stok_minimum ?? b.min_stok)).length,
     [bahanBaku]
   );
 

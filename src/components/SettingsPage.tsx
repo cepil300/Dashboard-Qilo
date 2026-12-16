@@ -17,7 +17,6 @@ import {
   KeyRound,
   Loader2,
   Percent,
-  Printer,
   QrCode,
   RefreshCw,
   Save,
@@ -58,6 +57,7 @@ import {
 } from '../lib/supabase';
 import { downloadJsonBackup, formatRupiah } from '../utils/format';
 import { ConfirmModal } from './ConfirmModal';
+import { SearchDropdown, type SearchDropdownOption } from './SearchDropdown';
 
 interface SettingsPageProps {
   userId: string;
@@ -130,6 +130,17 @@ const BANK_SUGGESTIONS = [
   'SeaBank',
   'Bank Jago',
   'Permata Bank',
+];
+
+const BANK_DROPDOWN_OPTIONS: SearchDropdownOption[] = BANK_SUGGESTIONS.map((b) => ({
+  value: b,
+  label: b,
+}));
+
+const ROLE_OPTIONS: SearchDropdownOption[] = [
+  { value: 'KASIR', label: 'Kasir (KASIR)' },
+  { value: 'ADMIN', label: 'Admin (ADMIN)' },
+  { value: 'OWNER', label: 'Owner (OWNER)' },
 ];
 
 function getExtCacheKey(userId: string): string {
@@ -676,7 +687,7 @@ export function SettingsPage({
       onNotify(
         'success',
         savedToPengaturanToko
-          ? 'Semua pengaturan toko & struk berhasil disimpan dan disinkronkan ke cloud.'
+          ? 'Semua pengaturan toko berhasil disimpan dan disinkronkan ke cloud.'
           : 'Semua pengaturan toko berhasil disimpan ke Supabase.'
       );
     } catch (err: unknown) {
@@ -901,11 +912,6 @@ export function SettingsPage({
     onNotify('success', 'File backup database JSON lengkap berhasil diunduh.');
   };
 
-  const footerLines = footerStruk
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean);
-
   return (
     <div className="space-y-6 max-w-6xl">
       {/* Header */}
@@ -913,7 +919,7 @@ export function SettingsPage({
         <div>
           <h1 className="text-2xl font-bold text-[#0F172A] tracking-tight">Pengaturan Toko</h1>
           <p className="text-sm text-[#475569] mt-1">
-            Atur profil &amp; struk, pajak &amp; pembayaran QRIS teks, manajemen kasir/PIN, serta kontrol Online QR Menu.
+            Atur profil toko, pajak &amp; pembayaran QRIS teks, manajemen kasir/PIN, serta kontrol Online QR Menu.
           </p>
         </div>
 
@@ -934,7 +940,7 @@ export function SettingsPage({
           [
             {
               id: 'toko',
-              label: 'Profil Toko & Struk',
+              label: 'Profil Toko',
               icon: Store,
             },
             {
@@ -984,351 +990,127 @@ export function SettingsPage({
         })}
       </div>
 
-      {/* TAB 1: PROFIL TOKO & TAMPILAN STRUK */}
+      {/* TAB 1: PROFIL TOKO */}
       {activeTab === 'toko' && (
-        <form onSubmit={handleSubmitForm} className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-          <div className="xl:col-span-7 space-y-6">
-            {/* Identitas Toko */}
-            <section className="bg-white border border-[#DCE7F0] rounded-2xl p-6 space-y-5">
-              <div className="flex items-start gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#E8F7FE] border border-[#CBEAF9] flex items-center justify-center shrink-0 text-[#00A2E8]">
-                  <Store className="w-5 h-5" />
-                </div>
-                <div>
-                  <h2 className="text-base font-semibold text-[#0F172A]">Identitas Toko</h2>
-                  <p className="text-xs text-[#475569] mt-0.5">
-                    Data utama kedai yang tampil pada aplikasi kasir Android, struk cetak, dan katalog online.
-                  </p>
-                </div>
+        <form onSubmit={handleSubmitForm} className="space-y-6">
+          {/* Identitas Toko */}
+          <section className="bg-white border border-[#DCE7F0] rounded-2xl p-6 space-y-5">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#E8F7FE] border border-[#CBEAF9] flex items-center justify-center shrink-0 text-[#00A2E8]">
+                <Store className="w-5 h-5" />
               </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label
-                    htmlFor="settings-nama-toko"
-                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                  >
-                    Nama Toko / Kedai
-                  </label>
-                  <div className="relative">
-                    <Store className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      id="settings-nama-toko"
-                      type="text"
-                      required
-                      value={namaToko}
-                      onChange={(e) => setNamaToko(e.target.value)}
-                      placeholder="Nama kedai kopi Anda"
-                      className="w-full pl-10 pr-4 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="settings-nama-pemilik"
-                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                  >
-                    Nama Pemilik Toko
-                  </label>
-                  <div className="relative">
-                    <User className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      id="settings-nama-pemilik"
-                      type="text"
-                      value={namaPemilik}
-                      onChange={(e) => setNamaPemilik(e.target.value)}
-                      placeholder="Contoh: Budi Santoso"
-                      className="w-full pl-10 pr-4 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="settings-telepon"
-                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                  >
-                    Nomor Telepon / WhatsApp
-                  </label>
-                  <input
-                    id="settings-telepon"
-                    type="text"
-                    value={teleponToko}
-                    onChange={(e) => setTeleponToko(e.target.value)}
-                    placeholder="Contoh: 0812-3456-7890"
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="settings-email"
-                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                  >
-                    Email Akun Toko
-                  </label>
-                  <input
-                    id="settings-email"
-                    type="email"
-                    disabled
-                    value={userEmail}
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl text-sm text-[#64748B] cursor-not-allowed"
-                  />
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label
-                    htmlFor="settings-alamat"
-                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                  >
-                    Alamat Toko
-                  </label>
-                  <textarea
-                    id="settings-alamat"
-                    rows={2}
-                    value={alamatToko}
-                    onChange={(e) => setAlamatToko(e.target.value)}
-                    placeholder="Jl. Merdeka No. 12, Kecamatan Sumur Bandung, Kota Bandung"
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  />
-                </div>
-              </div>
-            </section>
-
-            {/* Header & Footer Struk */}
-            <section className="bg-white border border-[#DCE7F0] rounded-2xl p-6 space-y-5">
-              <div className="flex items-start gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#E8F7FE] border border-[#CBEAF9] flex items-center justify-center shrink-0 text-[#00A2E8]">
-                  <Printer className="w-5 h-5" />
-                </div>
-                <div>
-                  <h2 className="text-base font-semibold text-[#0F172A]">
-                    Header &amp; Footer Struk Thermal
-                  </h2>
-                  <p className="text-xs text-[#475569] mt-0.5">
-                    Atur teks header/tagline dan catatan kaki struk (ucapan terima kasih, info Wi-Fi, atau akun media sosial) tanpa logo gambar.
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label
-                    htmlFor="settings-tagline"
-                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                  >
-                    Header Struk / Tagline Toko
-                  </label>
-                  <input
-                    id="settings-tagline"
-                    type="text"
-                    value={taglineToko}
-                    onChange={(e) => setTaglineToko(e.target.value)}
-                    placeholder="Contoh: Specialty Coffee & Eatery"
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="settings-kertas"
-                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                  >
-                    Lebar Kertas Printer Thermal
-                  </label>
-                  <select
-                    id="settings-kertas"
-                    value={lebarKertas}
-                    onChange={(e) => setLebarKertas(e.target.value === '80mm' ? '80mm' : '58mm')}
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  >
-                    <option value="58mm">58mm (Standar Bluetooth Thermal)</option>
-                    <option value="80mm">80mm (Lebar Kasir Meja)</option>
-                  </select>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label
-                    htmlFor="settings-footer"
-                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                  >
-                    Catatan Footer Struk
-                  </label>
-                  <textarea
-                    id="settings-footer"
-                    rows={3}
-                    value={footerStruk}
-                    onChange={(e) => setFooterStruk(e.target.value)}
-                    placeholder={'Terima kasih telah berkunjung!\nWi-Fi: QiloGuest / Pass: kopi1234\nIG: @kedaiqilo'}
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  />
-                  <span className="text-[11px] text-[#64748B] block mt-1">
-                    Anda dapat menulis beberapa baris (misalnya ucapan, password Wi-Fi, dan media sosial).
-                  </span>
-                </div>
-              </div>
-
               <div>
-                <span className="text-xs font-semibold text-[#475569] block mb-2.5">
-                  Elemen Teks yang Ditampilkan di Struk Cetak
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <ToggleRow
-                    label="Tampilkan Header / Tagline"
-                    checked={tampilkanTagline}
-                    onChange={setTampilkanTagline}
-                  />
-                  <ToggleRow
-                    label="Tampilkan Alamat Toko"
-                    checked={tampilkanAlamat}
-                    onChange={setTampilkanAlamat}
-                  />
-                  <ToggleRow
-                    label="Tampilkan Telepon / WA"
-                    checked={tampilkanTelepon}
-                    onChange={setTampilkanTelepon}
-                  />
-                  <ToggleRow
-                    label="Tampilkan Nama Kasir"
-                    checked={tampilkanKasir}
-                    onChange={setTampilkanKasir}
-                  />
-                  <ToggleRow
-                    label="Tampilkan Footer Struk"
-                    checked={tampilkanFooter}
-                    onChange={setTampilkanFooter}
-                  />
-                </div>
-              </div>
-
-              <div className="pt-2 flex justify-end">
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-sm font-semibold rounded-xl transition-colors disabled:opacity-60"
-                >
-                  {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                  Simpan Pengaturan
-                </button>
-              </div>
-            </section>
-          </div>
-
-          {/* Live Thermal Receipt Preview */}
-          <aside className="xl:col-span-5 bg-white border border-[#DCE7F0] rounded-2xl p-6 space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-[#0F172A]">
-                  Pratinjau Struk Thermal ({lebarKertas})
-                </h3>
-                <p className="text-xs text-[#64748B]">
-                  Simulasi tampilan struk teks yang dicetak di kasir Android
+                <h2 className="text-base font-semibold text-[#0F172A]">Identitas Toko</h2>
+                <p className="text-xs text-[#475569] mt-0.5">
+                  Data utama kedai yang tampil pada aplikasi kasir Android dan katalog online. Pengaturan tampilan struk dikelola langsung di aplikasi kasir.
                 </p>
               </div>
-              <span className="px-2 py-0.5 text-[11px] font-mono font-semibold bg-[#F4F8FB] border border-[#DCE7F0] rounded-md text-[#0077AD]">
-                {lebarKertas}
-              </span>
             </div>
 
-            <div className="bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl p-4 flex justify-center">
-              <div
-                className={`w-full bg-white border border-dashed border-[#CBD9E6] rounded-lg p-4 font-mono text-[11px] leading-relaxed text-[#0F172A] shadow-xs ${
-                  lebarKertas === '58mm' ? 'max-w-[270px]' : 'max-w-[340px]'
-                }`}
-              >
-                <div className="text-center space-y-0.5 pb-2 border-b border-dashed border-[#CBD5E1]">
-                  <div className="text-sm font-bold uppercase tracking-wide">
-                    {namaToko.trim() || 'NAMA TOKO ANDA'}
-                  </div>
-                  {tampilkanTagline && taglineToko.trim() && (
-                    <div className="text-[10px] text-[#475569]">{taglineToko.trim()}</div>
-                  )}
-                  {tampilkanAlamat && alamatToko.trim() && (
-                    <div className="text-[10px] text-[#475569]">{alamatToko.trim()}</div>
-                  )}
-                  {tampilkanTelepon && teleponToko.trim() && (
-                    <div className="text-[10px] text-[#475569]">Telp/WA: {teleponToko.trim()}</div>
-                  )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label
+                  htmlFor="settings-nama-toko"
+                  className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                >
+                  Nama Toko / Kedai
+                </label>
+                <div className="relative">
+                  <Store className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="settings-nama-toko"
+                    type="text"
+                    required
+                    value={namaToko}
+                    onChange={(e) => setNamaToko(e.target.value)}
+                    placeholder="Nama kedai kopi Anda"
+                    className="w-full pl-10 pr-4 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  />
                 </div>
+              </div>
 
-                <div className="py-2 border-b border-dashed border-[#CBD5E1] text-[10px] text-[#475569] space-y-0.5">
-                  <div className="flex justify-between">
-                    <span>No: QL-2601</span>
-                    <span>14:25</span>
-                  </div>
-                  {tampilkanKasir && (
-                    <div className="flex justify-between">
-                      <span>Kasir: {karyawan[0]?.nama || 'Kasir 1'}</span>
-                      <span>Meja 03</span>
-                    </div>
-                  )}
+              <div>
+                <label
+                  htmlFor="settings-nama-pemilik"
+                  className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                >
+                  Nama Pemilik Toko
+                </label>
+                <div className="relative">
+                  <User className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="settings-nama-pemilik"
+                    type="text"
+                    value={namaPemilik}
+                    onChange={(e) => setNamaPemilik(e.target.value)}
+                    placeholder="Contoh: Budi Santoso"
+                    className="w-full pl-10 pr-4 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  />
                 </div>
+              </div>
 
-                <div className="py-2 border-b border-dashed border-[#CBD5E1] space-y-1 text-[11px]">
-                  <div>
-                    <div className="font-semibold">Kopi Susu Gula Aren</div>
-                    <div className="flex justify-between text-[#475569]">
-                      <span>2 x 18.000</span>
-                      <span>36.000</span>
-                    </div>
-                  </div>
-                  <div>
-                    <div className="font-semibold">Croissant Butter</div>
-                    <div className="flex justify-between text-[#475569]">
-                      <span>1 x 14.000</span>
-                      <span>14.000</span>
-                    </div>
-                  </div>
-                </div>
+              <div>
+                <label
+                  htmlFor="settings-telepon"
+                  className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                >
+                  Nomor Telepon / WhatsApp
+                </label>
+                <input
+                  id="settings-telepon"
+                  type="text"
+                  value={teleponToko}
+                  onChange={(e) => setTeleponToko(e.target.value)}
+                  placeholder="Contoh: 0812-3456-7890"
+                  className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                />
+              </div>
 
-                <div className="py-2 border-b border-dashed border-[#CBD5E1] space-y-0.5 text-[10px]">
-                  <div className="flex justify-between">
-                    <span>Subtotal</span>
-                    <span>50.000</span>
-                  </div>
-                  {serviceAktif && taxPreview.sPct > 0 && (
-                    <div className="flex justify-between text-[#475569]">
-                      <span>
-                        Service ({taxPreview.sPct}%{serviceInklusif ? ' inkl.' : ''})
-                      </span>
-                      <span>
-                        {serviceInklusif
-                          ? `(${taxPreview.includedService.toLocaleString('id-ID')})`
-                          : taxPreview.extraService.toLocaleString('id-ID')}
-                      </span>
-                    </div>
-                  )}
-                  {pajakAktif && taxPreview.pPct > 0 && (
-                    <div className="flex justify-between text-[#475569]">
-                      <span>
-                        Pajak ({taxPreview.pPct}%{pajakInklusif ? ' inkl.' : ''})
-                      </span>
-                      <span>
-                        {pajakInklusif
-                          ? `(${taxPreview.includedPajak.toLocaleString('id-ID')})`
-                          : taxPreview.extraPajak.toLocaleString('id-ID')}
-                      </span>
-                    </div>
-                  )}
-                  <div className="flex justify-between font-bold text-xs pt-1">
-                    <span>TOTAL</span>
-                    <span>Rp {taxPreview.total.toLocaleString('id-ID')}</span>
-                  </div>
-                </div>
+              <div>
+                <label
+                  htmlFor="settings-email"
+                  className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                >
+                  Email Akun Toko
+                </label>
+                <input
+                  id="settings-email"
+                  type="email"
+                  disabled
+                  value={userEmail}
+                  className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl text-sm text-[#64748B] cursor-not-allowed"
+                />
+              </div>
 
-                {tampilkanFooter && (
-                  <div className="pt-2 text-center text-[10px] text-[#475569] space-y-0.5">
-                    {footerLines.length > 0 ? (
-                      footerLines.map((line, i) => <div key={i}>{line}</div>)
-                    ) : (
-                      <div>Terima kasih telah berkunjung!</div>
-                    )}
-                  </div>
-                )}
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="settings-alamat"
+                  className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                >
+                  Alamat Toko
+                </label>
+                <textarea
+                  id="settings-alamat"
+                  rows={2}
+                  value={alamatToko}
+                  onChange={(e) => setAlamatToko(e.target.value)}
+                  placeholder="Jl. Merdeka No. 12, Kecamatan Sumur Bandung, Kota Bandung"
+                  className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                />
               </div>
             </div>
-          </aside>
+
+            <div className="pt-2 flex justify-end">
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-sm font-semibold rounded-xl transition-colors disabled:opacity-60"
+              >
+                {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                Simpan Pengaturan
+              </button>
+            </div>
+          </section>
         </form>
       )}
 
@@ -1640,20 +1422,15 @@ export function SettingsPage({
                   >
                     Nama Bank
                   </label>
-                  <input
+                  <SearchDropdown
                     id="settings-bank-nama"
-                    type="text"
-                    list="bank-suggestions"
                     value={bankNama}
-                    onChange={(e) => setBankNama(e.target.value)}
-                    placeholder="Contoh: BCA / Mandiri"
-                    className="w-full px-3.5 py-2.5 bg-white border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:border-[#00A2E8]"
+                    onChange={setBankNama}
+                    options={BANK_DROPDOWN_OPTIONS}
+                    allowCustom
+                    clearable
+                    placeholder="Pilih atau ketik nama bank..."
                   />
-                  <datalist id="bank-suggestions">
-                    {BANK_SUGGESTIONS.map((b) => (
-                      <option key={b} value={b} />
-                    ))}
-                  </datalist>
                 </div>
 
                 <div>
@@ -1735,8 +1512,18 @@ export function SettingsPage({
                     value={empSearch}
                     onChange={(e) => setEmpSearch(e.target.value)}
                     placeholder="Cari nama atau peran..."
-                    className="w-full sm:w-56 pl-9 pr-3.5 py-2 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                    className="w-full sm:w-56 pl-9 pr-8 py-2 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                   />
+                  {empSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setEmpSearch('')}
+                      aria-label="Hapus pencarian karyawan"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#0F172A]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -2263,21 +2050,18 @@ export function SettingsPage({
                     >
                       Peran / Jabatan
                     </label>
-                    <select
+                    <SearchDropdown
                       id="emp-peran"
                       value={empForm.peran}
-                      onChange={(e) =>
+                      onChange={(val) =>
                         setEmpForm((f) => ({
                           ...f,
-                          peran: normalizeRole(e.target.value),
+                          peran: normalizeRole(val),
                         }))
                       }
-                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                    >
-                      <option value="KASIR">Kasir (KASIR)</option>
-                      <option value="ADMIN">Admin (ADMIN)</option>
-                      <option value="OWNER">Owner (OWNER)</option>
-                    </select>
+                      options={ROLE_OPTIONS}
+                      searchable={false}
+                    />
                   </div>
 
                   <div>

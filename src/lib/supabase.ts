@@ -255,6 +255,90 @@ export function normalizeBahanBakuFields(raw: Partial<BahanBaku>): {
   };
 }
 
+function getBahanMinStockCacheKey(userId: string): string {
+  return `qilo_bahan_min_stock:${userId}`;
+}
+
+function getBahanMinStockIdentityKeys(identity: {
+  id?: string | null;
+  cloud_id?: string | null;
+  local_id?: number | null;
+}): string[] {
+  const keys: string[] = [];
+  if (identity.id) keys.push(`id:${identity.id}`);
+  if (identity.cloud_id) keys.push(`cloud:${identity.cloud_id}`);
+  if (identity.local_id !== undefined && identity.local_id !== null) {
+    keys.push(`local:${identity.local_id}`);
+  }
+  return keys;
+}
+
+function readBahanMinStockMap(userId: string): Record<string, number> {
+  if (typeof window === 'undefined' || !userId) return {};
+  try {
+    const raw = window.localStorage.getItem(getBahanMinStockCacheKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function readBahanMinStockOverride(
+  userId: string | null | undefined,
+  identity: { id?: string | null; cloud_id?: string | null; local_id?: number | null }
+): number | null {
+  if (!userId) return null;
+  const map = readBahanMinStockMap(userId);
+  for (const k of getBahanMinStockIdentityKeys(identity)) {
+    const val = Number(map[k]);
+    if (k in map && Number.isFinite(val) && val >= 0) {
+      return val;
+    }
+  }
+  return null;
+}
+
+export function writeBahanMinStockOverride(
+  userId: string,
+  identity: { id?: string | null; cloud_id?: string | null; local_id?: number | null },
+  threshold: number
+): void {
+  if (typeof window === 'undefined' || !userId) return;
+  const cleanVal = Number.isFinite(threshold) && threshold >= 0 ? threshold : 0;
+  const map = readBahanMinStockMap(userId);
+  for (const k of getBahanMinStockIdentityKeys(identity)) {
+    map[k] = cleanVal;
+  }
+  try {
+    window.localStorage.setItem(getBahanMinStockCacheKey(userId), JSON.stringify(map));
+  } catch {
+    // Abaikan jika storage penuh / mode privat
+  }
+}
+
+export function clearBahanMinStockOverride(
+  userId: string,
+  identity: { id?: string | null; cloud_id?: string | null; local_id?: number | null }
+): void {
+  if (typeof window === 'undefined' || !userId) return;
+  const map = readBahanMinStockMap(userId);
+  let changed = false;
+  for (const k of getBahanMinStockIdentityKeys(identity)) {
+    if (k in map) {
+      delete map[k];
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  try {
+    window.localStorage.setItem(getBahanMinStockCacheKey(userId), JSON.stringify(map));
+  } catch {
+    // Abaikan jika storage penuh / mode privat
+  }
+}
+
 export interface ResepMenu {
   id: string;
   cloud_id?: string | null;
@@ -675,6 +759,51 @@ function extractMissingColumn(error: { code?: string; message?: string; details?
   return null;
 }
 
+function toSafeMenuNumber(value: unknown, fallback = 0): number {
+  if (value === null || value === undefined || value === '') return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function sanitizeMenuMutationPayload(
+  operation: 'insert' | 'upsert' | 'update',
+  payload: Record<string, unknown>
+): Record<string, unknown> {
+  const working = { ...payload };
+  const resolvedStok = toSafeMenuNumber(working.stok_langsung ?? working.stok, 0);
+  const resolvedStokMin = Math.max(
+    0,
+    Math.round(toSafeMenuNumber(working.stok_minimum ?? working.min_stok, 0))
+  );
+
+  if (operation === 'insert' || operation === 'upsert') {
+    working.stok_langsung = resolvedStok;
+    working.stok = resolvedStok;
+    working.stok_minimum = resolvedStokMin;
+    if ('min_stok' in working) {
+      working.min_stok = resolvedStokMin;
+    }
+  } else {
+    if ('stok_langsung' in working) {
+      working.stok_langsung = resolvedStok;
+    }
+    if ('stok' in working) {
+      working.stok = toSafeMenuNumber(working.stok ?? working.stok_langsung, 0);
+    }
+    if ('stok_minimum' in working) {
+      working.stok_minimum = resolvedStokMin;
+    }
+    if ('min_stok' in working) {
+      working.min_stok = Math.max(
+        0,
+        Math.round(toSafeMenuNumber(working.min_stok ?? working.stok_minimum, 0))
+      );
+    }
+  }
+
+  return working;
+}
+
 export async function adaptiveMutate(
   operation: 'insert' | 'upsert' | 'update',
   table: string,
@@ -686,9 +815,10 @@ export async function adaptiveMutate(
     returning?: boolean;
   }
 ): Promise<Record<string, unknown>[]> {
-  const working = { ...payload };
+  const working =
+    table === 'menus' ? sanitizeMenuMutationPayload(operation, payload) : { ...payload };
   const aliases = { ...COLUMN_ALIAS_MAP, ...(options?.aliasOverrides ?? {}) };
-  const maxAttempts = Math.max(40, Object.keys(payload).length * 2 + 5);
+  const maxAttempts = Math.max(40, Object.keys(working).length * 2 + 5);
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     let query;

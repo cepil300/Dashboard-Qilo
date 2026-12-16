@@ -79,6 +79,7 @@ import { resolveHoldOrderCode, stripOrderCodeFromNote } from '../utils/menuAvail
 import { generateFinancialPdfReport } from '../utils/pdfReport';
 import { ConfirmModal } from './ConfirmModal';
 import { SalesChart, type DailySalesPoint } from './SalesChart';
+import { SearchDropdown, type SearchDropdownOption } from './SearchDropdown';
 
 type TimeRange = 'today' | 'yesterday' | '7d' | '30d' | 'month' | 'all' | 'custom';
 type PaymentFilter = 'ALL' | 'Tunai' | 'QRIS' | 'Transfer';
@@ -482,7 +483,7 @@ export function DashboardPage({
   // Cash Expense Modal & Delete state
   const [expenseOpen, setExpenseOpen] = useState(false);
   const [editingExpense, setEditingExpense] = useState<PengeluaranKas | null>(null);
-  const [expenseKategori, setExpenseKategori] = useState('OPERASIONAL');
+  const [expenseKategori, setExpenseKategori] = useState('');
   const [expenseMetodeBayar, setExpenseMetodeBayar] = useState<ExpensePaymentMethod>('Cash');
   const [expenseKeterangan, setExpenseKeterangan] = useState('');
   const [expenseJumlah, setExpenseJumlah] = useState('');
@@ -495,14 +496,58 @@ export function DashboardPage({
   const [wasteSourceType, setWasteSourceType] = useState<'manual' | 'bahan' | 'menu'>('manual');
   const [wasteSourceId, setWasteSourceId] = useState('');
   const [wasteNamaItem, setWasteNamaItem] = useState('');
-  const [wasteSatuan, setWasteSatuan] = useState('pcs');
-  const [wasteJumlah, setWasteJumlah] = useState('1');
+  const [wasteSatuan, setWasteSatuan] = useState('');
+  const [wasteJumlah, setWasteJumlah] = useState('');
   const [wasteKerugian, setWasteKerugian] = useState('');
   const [wasteKeterangan, setWasteKeterangan] = useState('');
   const [wasteDeductStock, setWasteDeductStock] = useState(true);
   const [savingWaste, setSavingWaste] = useState(false);
   const [deleteWasteTarget, setDeleteWasteTarget] = useState<WasteLog | null>(null);
   const [deletingWaste, setDeletingWaste] = useState(false);
+
+  const expenseCategoryOptions = useMemo<SearchDropdownOption[]>(() => {
+    const base = EXPENSE_CATEGORIES.map((cat) => ({ value: cat.value, label: cat.label }));
+    if (expenseKategori && !EXPENSE_CATEGORIES.some((c) => c.value === expenseKategori)) {
+      base.push({ value: expenseKategori, label: expenseKategori });
+    }
+    return base;
+  }, [expenseKategori]);
+
+  const wasteProdukJadiMenus = useMemo(
+    () => menus.filter((m) => m.is_produk_jadi),
+    [menus]
+  );
+
+  const wasteSourceTypeOptions = useMemo<SearchDropdownOption[]>(
+    () => [
+      { value: 'bahan', label: `Bahan Baku (${bahanBaku.length})` },
+      { value: 'menu', label: `Menu Produk Jadi (${wasteProdukJadiMenus.length})` },
+      { value: 'manual', label: 'Input Manual' },
+    ],
+    [bahanBaku.length, wasteProdukJadiMenus.length]
+  );
+
+  const wasteBahanOptions = useMemo<SearchDropdownOption[]>(
+    () =>
+      bahanBaku.map((b) => ({
+        value: b.id,
+        label: b.nama,
+        sublabel: `Stok: ${formatNumber(b.stok)} ${b.satuan}`,
+        keywords: `${b.kategori ?? ''} ${b.satuan ?? ''}`,
+      })),
+    [bahanBaku]
+  );
+
+  const wasteMenuOptions = useMemo<SearchDropdownOption[]>(
+    () =>
+      wasteProdukJadiMenus.map((m) => ({
+        value: m.id,
+        label: m.nama,
+        sublabel: `Stok: ${formatNumber(m.stok_langsung)} pcs`,
+        keywords: m.kategori ?? '',
+      })),
+    [wasteProdukJadiMenus]
+  );
 
   // Hold Order Detail & Delete state
   const [selectedHoldOrder, setSelectedHoldOrder] = useState<HoldOrder | null>(null);
@@ -1396,20 +1441,11 @@ export function DashboardPage({
 
   const openWasteModal = () => {
     setWasteSourceType(bahanBaku.length > 0 ? 'bahan' : 'manual');
-    if (bahanBaku.length > 0) {
-      const first = bahanBaku[0];
-      setWasteSourceId(first.id);
-      setWasteNamaItem(first.nama);
-      setWasteSatuan(first.satuan || 'gram');
-      setWasteJumlah('1');
-      setWasteKerugian(String(Math.round(Number(first.harga_modal_satuan ?? 0))));
-    } else {
-      setWasteSourceId('');
-      setWasteNamaItem('');
-      setWasteSatuan('pcs');
-      setWasteJumlah('1');
-      setWasteKerugian('');
-    }
+    setWasteSourceId('');
+    setWasteNamaItem('');
+    setWasteSatuan('');
+    setWasteJumlah('');
+    setWasteKerugian('');
     setWasteKeterangan('');
     setWasteDeductStock(true);
     setWasteOpen(true);
@@ -1508,7 +1544,7 @@ export function DashboardPage({
 
   const openAddExpenseModal = () => {
     setEditingExpense(null);
-    setExpenseKategori('OPERASIONAL');
+    setExpenseKategori('');
     setExpenseMetodeBayar('Cash');
     setExpenseKeterangan('');
     setExpenseJumlah('');
@@ -1531,6 +1567,10 @@ export function DashboardPage({
     const jumlah = Math.max(0, Math.round(Number(expenseJumlah) || 0));
     const ket = expenseKeterangan.trim();
 
+    if (!expenseKategori.trim()) {
+      onNotify('error', 'Pilih kategori pengeluaran terlebih dahulu.');
+      return;
+    }
     if (!ket) {
       onNotify('error', 'Keterangan pengeluaran tidak boleh kosong.');
       return;
@@ -2813,8 +2853,18 @@ export function DashboardPage({
                     value={productSearch}
                     onChange={(e) => setProductSearch(e.target.value)}
                     placeholder="Cari nama menu atau kategori..."
-                    className="w-full pl-9 pr-3 py-1.5 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                    className="w-full pl-9 pr-8 py-1.5 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                   />
+                  {productSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setProductSearch('')}
+                      aria-label="Hapus pencarian produk"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#0F172A]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
 
                 <div className="inline-flex items-center rounded-xl bg-[#F4F8FB] border border-[#CBD9E6] p-0.5">
@@ -3855,21 +3905,15 @@ export function DashboardPage({
                   <label htmlFor="exp-kategori" className="block text-sm font-medium text-[#0F172A] mb-1.5">
                     Kategori Pengeluaran
                   </label>
-                  <select
+                  <SearchDropdown
                     id="exp-kategori"
                     value={expenseKategori}
-                    onChange={(e) => setExpenseKategori(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  >
-                    {EXPENSE_CATEGORIES.map((cat) => (
-                      <option key={cat.value} value={cat.value}>
-                        {cat.label}
-                      </option>
-                    ))}
-                    {!EXPENSE_CATEGORIES.some((c) => c.value === expenseKategori) && (
-                      <option value={expenseKategori}>{expenseKategori}</option>
-                    )}
-                  </select>
+                    onChange={setExpenseKategori}
+                    options={expenseCategoryOptions}
+                    searchable={false}
+                    required
+                    placeholder="Pilih kategori pengeluaran..."
+                  />
                 </div>
 
                 <div>
@@ -3966,42 +4010,20 @@ export function DashboardPage({
                   <label htmlFor="waste-source-type" className="block text-sm font-medium text-[#0F172A] mb-1.5">
                     Sumber Item
                   </label>
-                  <select
+                  <SearchDropdown
                     id="waste-source-type"
                     value={wasteSourceType}
-                    onChange={(e) => {
-                      const nextType = e.target.value as 'manual' | 'bahan' | 'menu';
+                    onChange={(val) => {
+                      const nextType = val as 'manual' | 'bahan' | 'menu';
                       setWasteSourceType(nextType);
-                      const qtyNum = Number(wasteJumlah) || 1;
-                      if (nextType === 'bahan' && bahanBaku.length > 0) {
-                        const first = bahanBaku[0];
-                        setWasteSourceId(first.id);
-                        setWasteNamaItem(first.nama);
-                        setWasteSatuan(first.satuan || 'gram');
-                        setWasteKerugian(
-                          String(Math.round(qtyNum * Number(first.harga_modal_satuan ?? 0)))
-                        );
-                      } else if (nextType === 'menu') {
-                        const produkJadi = menus.filter((m) => m.is_produk_jadi);
-                        if (produkJadi.length > 0) {
-                          const first = produkJadi[0];
-                          setWasteSourceId(first.id);
-                          setWasteNamaItem(first.nama);
-                          setWasteSatuan('pcs');
-                          setWasteKerugian(String(Math.round(qtyNum * Number(first.hpp ?? 0))));
-                        } else {
-                          setWasteSourceId('');
-                        }
-                      } else {
-                        setWasteSourceId('');
-                      }
+                      setWasteSourceId('');
+                      setWasteNamaItem('');
+                      setWasteSatuan(nextType === 'menu' ? 'pcs' : '');
+                      setWasteKerugian('');
                     }}
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  >
-                    <option value="bahan">Bahan Baku ({bahanBaku.length})</option>
-                    <option value="menu">Menu Produk Jadi ({menus.filter((m) => m.is_produk_jadi).length})</option>
-                    <option value="manual">Input Manual</option>
-                  </select>
+                    options={wasteSourceTypeOptions}
+                    searchable={false}
+                  />
                 </div>
 
                 {wasteSourceType === 'bahan' && bahanBaku.length > 0 && (
@@ -4009,29 +4031,27 @@ export function DashboardPage({
                     <label htmlFor="waste-bahan-select" className="block text-sm font-medium text-[#0F172A] mb-1.5">
                       Pilih Bahan Baku
                     </label>
-                    <select
+                    <SearchDropdown
                       id="waste-bahan-select"
                       value={wasteSourceId}
-                      onChange={(e) => {
-                        const b = bahanBaku.find((item) => item.id === e.target.value);
-                        setWasteSourceId(e.target.value);
+                      onChange={(nextId) => {
+                        const b = bahanBaku.find((item) => item.id === nextId);
+                        setWasteSourceId(nextId);
                         if (b) {
                           const qtyNum = Number(wasteJumlah) || 1;
                           setWasteNamaItem(b.nama);
-                          setWasteSatuan(b.satuan || 'gram');
+                          setWasteSatuan(b.satuan || '');
+                          if (!wasteJumlah.trim()) setWasteJumlah('1');
                           setWasteKerugian(
                             String(Math.round(qtyNum * Number(b.harga_modal_satuan ?? 0)))
                           );
                         }
                       }}
-                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
-                    >
-                      {bahanBaku.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.nama} (Stok: {formatNumber(b.stok)} {b.satuan})
-                        </option>
-                      ))}
-                    </select>
+                      options={wasteBahanOptions}
+                      searchable
+                      placeholder="Cari & pilih bahan baku..."
+                      searchPlaceholder="Cari nama bahan baku..."
+                    />
                   </div>
                 )}
 
@@ -4040,29 +4060,25 @@ export function DashboardPage({
                     <label htmlFor="waste-menu-select" className="block text-sm font-medium text-[#0F172A] mb-1.5">
                       Pilih Produk Jadi
                     </label>
-                    <select
+                    <SearchDropdown
                       id="waste-menu-select"
                       value={wasteSourceId}
-                      onChange={(e) => {
-                        const m = menus.find((item) => item.id === e.target.value);
-                        setWasteSourceId(e.target.value);
+                      onChange={(nextId) => {
+                        const m = menus.find((item) => item.id === nextId);
+                        setWasteSourceId(nextId);
                         if (m) {
                           const qtyNum = Number(wasteJumlah) || 1;
                           setWasteNamaItem(m.nama);
                           setWasteSatuan('pcs');
+                          if (!wasteJumlah.trim()) setWasteJumlah('1');
                           setWasteKerugian(String(Math.round(qtyNum * Number(m.hpp ?? 0))));
                         }
                       }}
-                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
-                    >
-                      {menus
-                        .filter((m) => m.is_produk_jadi)
-                        .map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.nama} (Stok: {formatNumber(m.stok_langsung)} pcs)
-                          </option>
-                        ))}
-                    </select>
+                      options={wasteMenuOptions}
+                      searchable
+                      placeholder="Cari & pilih produk jadi..."
+                      searchPlaceholder="Cari nama produk..."
+                    />
                   </div>
                 )}
 

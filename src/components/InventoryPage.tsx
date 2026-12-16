@@ -24,7 +24,7 @@ import {
   BAHAN_BAKU_CATEGORIES,
   catatPengeluaranKas,
   catatWasteLog,
-  DEFAULT_BAHAN_KATEGORI,
+  clearBahanMinStockOverride,
   deleteByForeignKeys,
   deleteRecord,
   generateCloudId,
@@ -39,6 +39,7 @@ import {
   sesuaikanStokMenu,
   supabase,
   updateRecordExact,
+  writeBahanMinStockOverride,
   type BahanBaku,
   type LogStok,
   type MenuItem,
@@ -54,6 +55,7 @@ import {
   normalizeTimestamp,
 } from '../utils/format';
 import { ConfirmModal } from './ConfirmModal';
+import { SearchDropdown, type SearchDropdownOption } from './SearchDropdown';
 
 interface InventoryPageProps {
   userId: string;
@@ -100,6 +102,7 @@ interface BahanFormState {
   curah_cost_mode: 'total' | 'unit';
   total_harga_curah: string;
   harga_modal_satuan: string;
+  stok_minimum: string;
 }
 
 const EMPTY_BAHAN: BahanFormState = {
@@ -107,17 +110,18 @@ const EMPTY_BAHAN: BahanFormState = {
   cloud_id: null,
   local_id: null,
   nama: '',
-  kategori: DEFAULT_BAHAN_KATEGORI,
-  satuan: 'gram',
+  kategori: '',
+  satuan: '',
   pakai_kemasan: false,
   nama_kemasan: '',
-  isi_per_kemasan: '1000',
-  qty_beli: '1',
+  isi_per_kemasan: '',
+  qty_beli: '',
   total_harga_beli: '',
   stok_curah: '',
   curah_cost_mode: 'total',
   total_harga_curah: '',
   harga_modal_satuan: '',
+  stok_minimum: '',
 };
 
 function formatRupiahPrecise(amount: number | null | undefined): string {
@@ -423,8 +427,8 @@ export function InventoryPage({
   const [wasteSourceType, setWasteSourceType] = useState<'manual' | 'bahan' | 'menu'>('bahan');
   const [wasteSourceId, setWasteSourceId] = useState('');
   const [wasteNamaItem, setWasteNamaItem] = useState('');
-  const [wasteJumlah, setWasteJumlah] = useState('1');
-  const [wasteSatuan, setWasteSatuan] = useState('gram');
+  const [wasteJumlah, setWasteJumlah] = useState('');
+  const [wasteSatuan, setWasteSatuan] = useState('');
   const [wasteKerugian, setWasteKerugian] = useState('');
   const [wasteKeterangan, setWasteKeterangan] = useState('');
   const [wasteDeductStock, setWasteDeductStock] = useState(true);
@@ -556,6 +560,77 @@ export function InventoryPage({
     });
     return Array.from(set);
   }, [menus]);
+
+  const unitDropdownOptions = useMemo<SearchDropdownOption[]>(
+    () => UNIT_SUGGESTIONS.map((u) => ({ value: u, label: u })),
+    []
+  );
+
+  const packagingDropdownOptions = useMemo<SearchDropdownOption[]>(
+    () => PACKAGING_SUGGESTIONS.map((p) => ({ value: p, label: p })),
+    []
+  );
+
+  const bahanKategoriDropdownOptions = useMemo<SearchDropdownOption[]>(() => {
+    const base: SearchDropdownOption[] = BAHAN_BAKU_CATEGORIES.map((cat) => ({
+      value: cat,
+      label: cat,
+    }));
+    if (
+      form.kategori &&
+      !(BAHAN_BAKU_CATEGORIES as readonly string[]).includes(form.kategori)
+    ) {
+      base.push({ value: form.kategori, label: form.kategori });
+    }
+    return base;
+  }, [form.kategori]);
+
+  const opnameReasonDropdownOptions = useMemo<SearchDropdownOption[]>(
+    () => OPNAME_REASON_OPTIONS.map((r) => ({ value: r, label: r })),
+    []
+  );
+
+  const restockBahanOptions = useMemo<SearchDropdownOption[]>(
+    () =>
+      bahanBaku.map((b) => ({
+        value: b.id,
+        label: b.nama,
+        sublabel: `Stok: ${formatNumber(b.stok)} ${b.satuan} · ${formatRupiahPrecise(b.harga_modal_satuan)}/${b.satuan}`,
+        keywords: `${b.kategori ?? ''} ${b.satuan ?? ''}`,
+      })),
+    [bahanBaku]
+  );
+
+  const opnameBahanOptions = useMemo<SearchDropdownOption[]>(
+    () =>
+      bahanBaku.map((b) => ({
+        value: b.id,
+        label: b.nama,
+        sublabel: `Sistem: ${formatNumber(b.stok)} ${b.satuan}`,
+        keywords: `${b.kategori ?? ''} ${b.satuan ?? ''}`,
+      })),
+    [bahanBaku]
+  );
+
+  const retailMenuOptions = useMemo<SearchDropdownOption[]>(
+    () =>
+      produkJadiMenus.map((m) => ({
+        value: m.id,
+        label: m.nama,
+        sublabel: `Stok: ${formatNumber(m.stok_langsung)} pcs`,
+        keywords: m.kategori ?? '',
+      })),
+    [produkJadiMenus]
+  );
+
+  const wasteSourceTypeOptions = useMemo<SearchDropdownOption[]>(
+    () => [
+      { value: 'bahan', label: `Bahan Baku (${bahanBaku.length})` },
+      { value: 'menu', label: `Menu Produk Retail (${produkJadiMenus.length})` },
+      { value: 'manual', label: 'Input Manual' },
+    ],
+    [bahanBaku.length, produkJadiMenus.length]
+  );
 
   const summary = useMemo(() => {
     let totalAsset = 0;
@@ -1030,6 +1105,12 @@ export function InventoryPage({
 
   const formPreview = useMemo(() => {
     const satuanLabel = form.satuan.trim() || 'pcs';
+    const parsedMin = Number(form.stok_minimum);
+    const stokMinimum =
+      form.stok_minimum.trim() !== '' && Number.isFinite(parsedMin) && parsedMin >= 0
+        ? parsedMin
+        : getLowStockThreshold(satuanLabel);
+
     if (form.pakai_kemasan) {
       const isiParsed = Number(form.isi_per_kemasan);
       const isiValid = Number.isFinite(isiParsed) && isiParsed > 0;
@@ -1043,6 +1124,7 @@ export function InventoryPage({
 
       return {
         satuanLabel,
+        stokMinimum,
         isi,
         isiValid,
         qty,
@@ -1060,6 +1142,7 @@ export function InventoryPage({
         totalStok > 0 ? Math.max(0, Number((totalHarga / totalStok).toFixed(2))) : 0;
       return {
         satuanLabel,
+        stokMinimum,
         isi: 1,
         isiValid: true,
         qty: totalStok,
@@ -1073,6 +1156,7 @@ export function InventoryPage({
     const modalSatuan = Number(unitCost.toFixed(2));
     return {
       satuanLabel,
+      stokMinimum,
       isi: 1,
       isiValid: true,
       qty: totalStok,
@@ -1265,6 +1349,7 @@ export function InventoryPage({
       curah_cost_mode: 'unit',
       total_harga_curah: String(totalNilai),
       harga_modal_satuan: String(currentCost),
+      stok_minimum: String(getBahanThreshold(item)),
     });
     setFormOpen(true);
   };
@@ -1274,12 +1359,13 @@ export function InventoryPage({
       if (nextChecked === prev.pakai_kemasan) return prev;
       if (nextChecked) {
         const isiNum = Number(prev.isi_per_kemasan);
-        const isi = Number.isFinite(isiNum) && isiNum > 0 ? isiNum : 1000;
+        const hasIsi = prev.isi_per_kemasan.trim() !== '' && Number.isFinite(isiNum) && isiNum > 0;
+        const isi = hasIsi ? isiNum : 1000;
         const curahStok = Number(prev.stok_curah);
         const hasCurahStok = prev.stok_curah.trim() !== '' && Number.isFinite(curahStok);
         const derivedQty = hasCurahStok
           ? String(Number((curahStok / isi).toFixed(4)))
-          : prev.qty_beli || '1';
+          : prev.qty_beli;
         const curahTotal =
           prev.curah_cost_mode === 'total'
             ? prev.total_harga_curah
@@ -1290,7 +1376,7 @@ export function InventoryPage({
         return {
           ...prev,
           pakai_kemasan: true,
-          isi_per_kemasan: String(isi),
+          isi_per_kemasan: hasIsi ? String(isiNum) : prev.isi_per_kemasan,
           qty_beli: derivedQty,
           total_harga_beli: curahTotal || prev.total_harga_beli,
         };
@@ -1331,12 +1417,23 @@ export function InventoryPage({
   };
 
   const openRestockModal = (target?: BahanBaku) => {
-    const chosen = target ?? bahanBaku[0];
-    if (!chosen) {
+    if (bahanBaku.length === 0) {
       onNotify('info', 'Tambahkan minimal 1 bahan baku terlebih dahulu sebelum melakukan restock.');
       return;
     }
-    applyRestockSelection(chosen);
+    if (target) {
+      applyRestockSelection(target);
+    } else {
+      setRestockBahanId('');
+      setRestockPakaiKemasan(false);
+      setRestockQtyKemasan('');
+      setRestockQtyLangsung('');
+      setRestockCostMode('total');
+      setRestockTotalHargaBeli('');
+      setRestockHargaSatuan('');
+      setRestockCatatan('');
+      setCatatKasKulakan(false);
+    }
     setRestockOpen(true);
   };
 
@@ -1348,12 +1445,18 @@ export function InventoryPage({
   };
 
   const openOpnameModal = (target?: BahanBaku) => {
-    const chosen = target ?? bahanBaku[0];
-    if (!chosen) {
+    if (bahanBaku.length === 0) {
       onNotify('info', 'Belum ada bahan baku yang dapat dilakukan stock opname.');
       return;
     }
-    applyOpnameSelection(chosen);
+    if (target) {
+      applyOpnameSelection(target);
+    } else {
+      setOpnameBahanId('');
+      setOpnameActualInput('');
+      setOpnameReason(OPNAME_REASON_OPTIONS[0]);
+      setOpnameNote('');
+    }
     setOpnameOpen(true);
   };
 
@@ -1370,13 +1473,26 @@ export function InventoryPage({
   const handleSaveBahan = async (e: FormEvent) => {
     e.preventDefault();
     const nama = form.nama.trim();
-    const kategori = normalizeBahanKategori(form.kategori);
-    const satuan = form.satuan.trim() || 'pcs';
+    const rawKategori = form.kategori.trim();
+    const rawSatuan = form.satuan.trim();
 
     if (!nama) {
       onNotify('error', 'Nama bahan baku tidak boleh kosong.');
       return;
     }
+
+    if (!rawSatuan) {
+      onNotify('error', 'Satuan dasar bahan baku tidak boleh kosong.');
+      return;
+    }
+
+    if (!rawKategori) {
+      onNotify('error', 'Pilih kategori bahan baku terlebih dahulu.');
+      return;
+    }
+
+    const kategori = normalizeBahanKategori(rawKategori);
+    const satuan = rawSatuan;
 
     if (form.pakai_kemasan && !formPreview.isiValid) {
       onNotify('error', 'Isi per kemasan harus lebih dari 0.');
@@ -1391,6 +1507,7 @@ export function InventoryPage({
 
     const stok = Number.isFinite(formPreview.totalStok) ? formPreview.totalStok : 0;
     const hargaModal = Math.max(0, formPreview.modalSatuan);
+    const stokMinimum = formPreview.stokMinimum;
 
     setSavingForm(true);
     try {
@@ -1399,6 +1516,8 @@ export function InventoryPage({
       const localId = form.local_id ?? existingItem?.local_id ?? generateLocalId();
       const targetId = form.id ?? cloudId;
       const nowIso = new Date().toISOString();
+
+      let minStockSavedToCloud = false;
 
       if (form.id) {
         const existingStok = Number(existingItem?.stok ?? 0);
@@ -1411,6 +1530,7 @@ export function InventoryPage({
           nama,
           kategori,
           satuan,
+          stok_minimum: stokMinimum,
           harga_modal_satuan: hargaModal,
           pakai_kemasan: pkgFields.pakai_kemasan,
           nama_kemasan: pkgFields.nama_kemasan,
@@ -1429,8 +1549,28 @@ export function InventoryPage({
             local_id: existingItem?.local_id ?? form.local_id,
           },
           userId,
-          updatePayload
+          updatePayload,
+          { aliasOverrides: { stok_minimum: 'min_stok' } }
         );
+
+        const resolvedIdentity = {
+          id: String(updatedRow.id ?? form.id),
+          cloud_id:
+            typeof updatedRow.cloud_id === 'string'
+              ? updatedRow.cloud_id
+              : existingItem?.cloud_id ?? cloudId,
+          local_id:
+            typeof updatedRow.local_id === 'number'
+              ? updatedRow.local_id
+              : existingItem?.local_id ?? localId,
+        };
+        minStockSavedToCloud =
+          'stok_minimum' in updatedRow || 'min_stok' in updatedRow;
+        if (minStockSavedToCloud) {
+          clearBahanMinStockOverride(userId, resolvedIdentity);
+        } else {
+          writeBahanMinStockOverride(userId, resolvedIdentity, stokMinimum);
+        }
 
         if (stockChanged && existingItem) {
           const delta = stok - existingStok;
@@ -1445,21 +1585,42 @@ export function InventoryPage({
           });
         }
       } else {
-        await adaptiveMutate('insert', 'bahan_baku', {
-          id: targetId,
-          cloud_id: cloudId,
-          local_id: localId,
-          user_id: userId,
-          nama,
-          kategori,
-          satuan,
-          stok,
-          harga_modal_satuan: hargaModal,
-          pakai_kemasan: pkgFields.pakai_kemasan,
-          nama_kemasan: pkgFields.nama_kemasan,
-          isi_per_kemasan: pkgFields.isi_per_kemasan,
-          updated_at: nowIso,
-        });
+        const insertedRows = await adaptiveMutate(
+          'insert',
+          'bahan_baku',
+          {
+            id: targetId,
+            cloud_id: cloudId,
+            local_id: localId,
+            user_id: userId,
+            nama,
+            kategori,
+            satuan,
+            stok,
+            stok_minimum: stokMinimum,
+            harga_modal_satuan: hargaModal,
+            pakai_kemasan: pkgFields.pakai_kemasan,
+            nama_kemasan: pkgFields.nama_kemasan,
+            isi_per_kemasan: pkgFields.isi_per_kemasan,
+            updated_at: nowIso,
+          },
+          { aliasOverrides: { stok_minimum: 'min_stok' }, returning: true }
+        );
+        const insertedRow = insertedRows[0] ?? {};
+        const resolvedIdentity = {
+          id: typeof insertedRow.id === 'string' ? insertedRow.id : targetId,
+          cloud_id:
+            typeof insertedRow.cloud_id === 'string' ? insertedRow.cloud_id : cloudId,
+          local_id:
+            typeof insertedRow.local_id === 'number' ? insertedRow.local_id : localId,
+        };
+        minStockSavedToCloud =
+          'stok_minimum' in insertedRow || 'min_stok' in insertedRow;
+        if (minStockSavedToCloud) {
+          clearBahanMinStockOverride(userId, resolvedIdentity);
+        } else {
+          writeBahanMinStockOverride(userId, resolvedIdentity, stokMinimum);
+        }
 
         if (stok > 0) {
           await insertLogStok({
@@ -1484,9 +1645,11 @@ export function InventoryPage({
       setFormOpen(false);
       onNotify(
         'success',
-        form.id
-          ? `Bahan baku "${nama}" berhasil diperbarui.`
-          : `Bahan baku "${nama}" berhasil ditambahkan.`
+        !minStockSavedToCloud
+          ? `Bahan baku "${nama}" disimpan (batas stok menipis ${formatNumber(stokMinimum)} ${satuan} tersimpan lokal karena kolom stok_minimum belum ada di Supabase).`
+          : form.id
+            ? `Bahan baku "${nama}" berhasil diperbarui.`
+            : `Bahan baku "${nama}" berhasil ditambahkan.`
       );
     } catch (err: unknown) {
       onNotify('error', getErrorMessage(err, 'Gagal menyimpan bahan baku.'));
@@ -1995,20 +2158,19 @@ export function InventoryPage({
   };
 
   const openWasteModal = (targetBahan?: BahanBaku) => {
-    const bahanItem = targetBahan ?? bahanBaku[0];
-    if (bahanItem) {
+    if (targetBahan) {
       setWasteSourceType('bahan');
-      setWasteSourceId(bahanItem.id);
-      setWasteNamaItem(bahanItem.nama);
-      setWasteSatuan(bahanItem.satuan || 'gram');
+      setWasteSourceId(targetBahan.id);
+      setWasteNamaItem(targetBahan.nama);
+      setWasteSatuan(targetBahan.satuan || '');
       setWasteJumlah('1');
-      setWasteKerugian(String(Math.round(Number(bahanItem.harga_modal_satuan ?? 0))));
+      setWasteKerugian(String(Math.round(Number(targetBahan.harga_modal_satuan ?? 0))));
     } else {
-      setWasteSourceType('manual');
+      setWasteSourceType(bahanBaku.length > 0 ? 'bahan' : 'manual');
       setWasteSourceId('');
       setWasteNamaItem('');
-      setWasteSatuan('pcs');
-      setWasteJumlah('1');
+      setWasteSatuan('');
+      setWasteJumlah('');
       setWasteKerugian('');
     }
     setWasteKeterangan('');
@@ -2450,8 +2612,18 @@ export function InventoryPage({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Cari nama bahan baku, kategori, satuan, atau kemasan..."
-                  className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  className="w-full pl-10 pr-9 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                 />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Hapus pencarian bahan"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-[#64748B] hover:text-[#0F172A]"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl self-start lg:self-auto">
@@ -2611,7 +2783,7 @@ export function InventoryPage({
                                 {kategori}
                               </span>
                               <span className="text-[11px] font-normal text-[#64748B]">
-                                Batas min: &gt; {formatNumber(threshold)} {item.satuan}
+                                Batas min: &le; {formatNumber(threshold)} {item.satuan}
                               </span>
                             </div>
                           </td>
@@ -2780,19 +2952,15 @@ export function InventoryPage({
                 >
                   Alasan Opname Massal
                 </label>
-                <select
+                <SearchDropdown
                   id="bulk-opname-reason"
                   value={bulkOpnameReason}
-                  onChange={(e) => setBulkOpnameReason(e.target.value)}
+                  onChange={setBulkOpnameReason}
+                  options={opnameReasonDropdownOptions}
+                  searchable={false}
                   disabled={savingBulkOpname}
-                  className="w-full px-3 py-2 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                >
-                  {OPNAME_REASON_OPTIONS.map((reason) => (
-                    <option key={reason} value={reason}>
-                      {reason}
-                    </option>
-                  ))}
-                </select>
+                  placeholder="Pilih alasan opname..."
+                />
               </div>
 
               <div className="md:col-span-5">
@@ -2903,8 +3071,18 @@ export function InventoryPage({
                   value={bulkOpnameSearch}
                   onChange={(e) => setBulkOpnameSearch(e.target.value)}
                   placeholder="Cari nama item atau satuan..."
-                  className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  className="w-full pl-10 pr-9 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                 />
+                {bulkOpnameSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setBulkOpnameSearch('')}
+                    aria-label="Hapus pencarian opname"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-[#64748B] hover:text-[#0F172A]"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl self-start">
@@ -3184,8 +3362,18 @@ export function InventoryPage({
                 value={logSearchQuery}
                 onChange={(e) => setLogSearchQuery(e.target.value)}
                 placeholder="Cari nama bahan, keterangan, atau referensi order..."
-                className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                className="w-full pl-10 pr-9 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
               />
+              {logSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setLogSearchQuery('')}
+                  aria-label="Hapus pencarian mutasi"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-[#64748B] hover:text-[#0F172A]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl self-start xl:self-auto">
@@ -3570,8 +3758,18 @@ export function InventoryPage({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Cari produk retail atau kategori..."
-                  className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  className="w-full pl-10 pr-9 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                 />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Hapus pencarian produk"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-[#64748B] hover:text-[#0F172A]"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl self-start lg:self-auto">
@@ -3767,13 +3965,13 @@ export function InventoryPage({
       {/* Add / Edit Bahan Modal */}
       {formOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="bahan-modal-title"
         >
-          <div className="w-full max-w-lg bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden max-h-[92vh] flex flex-col">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E6EEF5] shrink-0">
+          <div className="w-full max-w-5xl bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden max-h-[94vh] flex flex-col">
+            <div className="flex items-center justify-between px-5 sm:px-6 py-3.5 border-b border-[#E6EEF5] shrink-0">
               <h2 id="bahan-modal-title" className="text-lg font-bold text-[#0F172A]">
                 {form.id ? 'Edit Bahan Baku' : 'Tambah Bahan Baku'}
               </h2>
@@ -3788,299 +3986,328 @@ export function InventoryPage({
               </button>
             </div>
 
-            <form onSubmit={handleSaveBahan} className="flex-1 overflow-y-auto">
-              <div className="p-6 space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  <div className="sm:col-span-2">
-                    <label
-                      htmlFor="bahan-nama"
-                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                    >
-                      Nama Bahan Baku
-                    </label>
-                    <input
-                      id="bahan-nama"
-                      type="text"
-                      required
-                      value={form.nama}
-                      onChange={(e) => setForm((f) => ({ ...f, nama: e.target.value }))}
-                      placeholder="Contoh: Sirup Vanilla / Susu UHT"
-                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="bahan-satuan"
-                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                    >
-                      Satuan Dasar
-                    </label>
-                    <input
-                      id="bahan-satuan"
-                      type="text"
-                      list="unit-suggestions"
-                      required
-                      value={form.satuan}
-                      onChange={(e) => setForm((f) => ({ ...f, satuan: e.target.value }))}
-                      placeholder="ml / gram"
-                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                    />
-                    <datalist id="unit-suggestions">
-                      {UNIT_SUGGESTIONS.map((u) => (
-                        <option key={u} value={u} />
-                      ))}
-                    </datalist>
-                  </div>
-                </div>
+            <form onSubmit={handleSaveBahan} className="flex-1 flex flex-col min-h-0">
+              <div className="flex-1 overflow-y-auto p-5 sm:p-6">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  {/* Kolom Kiri: Identitas, Satuan, Batas Menipis, Kategori & Mode Kemasan */}
+                  <div className="lg:col-span-6 space-y-3.5">
+                    <div>
+                      <label
+                        htmlFor="bahan-nama"
+                        className="block text-sm font-medium text-[#0F172A] mb-1"
+                      >
+                        Nama Bahan Baku
+                      </label>
+                      <input
+                        id="bahan-nama"
+                        type="text"
+                        required
+                        value={form.nama}
+                        onChange={(e) => setForm((f) => ({ ...f, nama: e.target.value }))}
+                        placeholder="Contoh: Sirup Vanilla / Susu UHT"
+                        className="w-full px-3.5 py-2 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                      />
+                    </div>
 
-                <div>
-                  <label
-                    htmlFor="bahan-kategori"
-                    className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                  >
-                    Kategori Bahan Baku
-                  </label>
-                  <select
-                    id="bahan-kategori"
-                    value={form.kategori}
-                    onChange={(e) => setForm((f) => ({ ...f, kategori: e.target.value }))}
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-medium text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  >
-                    {BAHAN_BAKU_CATEGORIES.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
-                      </option>
-                    ))}
-                    {form.kategori &&
-                      !(BAHAN_BAKU_CATEGORIES as readonly string[]).includes(form.kategori) && (
-                        <option value={form.kategori}>{form.kategori}</option>
-                      )}
-                  </select>
-                </div>
-
-                {/* Toggle Switch: Beli per Kemasan */}
-                <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0]">
-                  <div className="min-w-0">
-                    <span className="text-sm font-semibold text-[#0F172A] block">
-                      Beli per Kemasan (Botol / Pack / Dus)
-                    </span>
-                    <span className="text-xs text-[#64748B] block mt-0.5">
-                      {form.pakai_kemasan
-                        ? 'Aktif: stok & modal otomatis dikonversi dari qty kemasan ke satuan dasar.'
-                        : 'Nonaktif: input langsung stok & modal dalam satuan dasar (curah/timbangan).'}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={form.pakai_kemasan}
-                    aria-label="Beli per Kemasan"
-                    onClick={() => handleToggleFormKemasan(!form.pakai_kemasan)}
-                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-[#00A2E8] focus:ring-offset-2 ${
-                      form.pakai_kemasan ? 'bg-[#00A2E8]' : 'bg-[#CBD5E1]'
-                    }`}
-                  >
-                    <span
-                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
-                        form.pakai_kemasan ? 'translate-x-5' : 'translate-x-0'
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                {form.pakai_kemasan ? (
-                  <div className="space-y-4">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label
-                          htmlFor="bahan-nama-kemasan"
-                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                          htmlFor="bahan-satuan"
+                          className="block text-sm font-medium text-[#0F172A] mb-1"
                         >
-                          Nama Kemasan{' '}
-                          <span className="text-xs font-normal text-[#64748B]">(opsional)</span>
+                          Satuan Dasar
                         </label>
-                        <input
-                          id="bahan-nama-kemasan"
-                          type="text"
-                          list="packaging-suggestions"
-                          value={form.nama_kemasan}
-                          onChange={(e) => setForm((f) => ({ ...f, nama_kemasan: e.target.value }))}
-                          placeholder="Botol / Pack / Dus"
-                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                        />
-                        <datalist id="packaging-suggestions">
-                          {PACKAGING_SUGGESTIONS.map((p) => (
-                            <option key={p} value={p} />
-                          ))}
-                        </datalist>
-                      </div>
-                      <div>
-                        <label
-                          htmlFor="bahan-isi-kemasan"
-                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                        >
-                          Isi per {form.nama_kemasan.trim() || 'Kemasan'} ({formPreview.satuanLabel})
-                        </label>
-                        <input
-                          id="bahan-isi-kemasan"
-                          type="number"
-                          min="0.01"
-                          step="any"
-                          required
-                          value={form.isi_per_kemasan}
-                          onChange={(e) =>
-                            setForm((f) => ({ ...f, isi_per_kemasan: e.target.value }))
+                        <SearchDropdown
+                          id="bahan-satuan"
+                          value={form.satuan}
+                          onChange={(nextSatuan) =>
+                            setForm((f) => ({
+                              ...f,
+                              satuan: nextSatuan,
+                            }))
                           }
-                          placeholder="1000"
-                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                          options={unitDropdownOptions}
+                          allowCustom
+                          clearable
+                          required
+                          placeholder="Pilih atau ketik satuan (ml, gram, pcs)..."
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="bahan-kategori"
+                          className="block text-sm font-medium text-[#0F172A] mb-1"
+                        >
+                          Kategori Bahan Baku
+                        </label>
+                        <SearchDropdown
+                          id="bahan-kategori"
+                          value={form.kategori}
+                          onChange={(val) => setForm((f) => ({ ...f, kategori: val }))}
+                          options={bahanKategoriDropdownOptions}
+                          searchable={false}
+                          required
+                          placeholder="Pilih kategori bahan..."
                         />
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div>
-                        <label
-                          htmlFor="bahan-qty-beli"
-                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                        >
-                          Qty Beli ({form.nama_kemasan.trim() || 'Kemasan'})
-                        </label>
-                        <input
-                          id="bahan-qty-beli"
-                          type="number"
-                          step="any"
-                          required
-                          value={form.qty_beli}
-                          onChange={(e) => setForm((f) => ({ ...f, qty_beli: e.target.value }))}
-                          placeholder="1"
-                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                        />
+                    <div>
+                      <label
+                        htmlFor="bahan-stok-minimum"
+                        className="block text-sm font-medium text-[#0F172A] mb-1"
+                      >
+                        Batas Stok Menipis ({form.satuan.trim() || 'unit'})
+                      </label>
+                      <input
+                        id="bahan-stok-minimum"
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={form.stok_minimum}
+                        onChange={(e) => setForm((f) => ({ ...f, stok_minimum: e.target.value }))}
+                        placeholder={
+                          form.satuan.trim()
+                            ? `Otomatis: ${getLowStockThreshold(form.satuan)}`
+                            : 'Contoh: 100'
+                        }
+                        className="w-full px-3.5 py-2 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                      />
+                      <p className="text-[11px] text-[#64748B] mt-1">
+                        Notifikasi stok menipis aktif saat sisa stok &le; batas ini.
+                      </p>
+                    </div>
+
+                    {/* Toggle Switch: Beli per Kemasan */}
+                    <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0]">
+                      <div className="min-w-0">
+                        <span className="text-sm font-semibold text-[#0F172A] block">
+                          Beli per Kemasan (Botol / Pack / Dus)
+                        </span>
+                        <span className="text-[11px] text-[#64748B] block mt-0.5 leading-snug">
+                          {form.pakai_kemasan
+                            ? 'Stok & modal otomatis dikonversi dari qty kemasan ke satuan dasar.'
+                            : 'Input langsung stok & modal dalam satuan dasar (curah/timbangan).'}
+                        </span>
                       </div>
-                      <div>
-                        <label
-                          htmlFor="bahan-total-harga"
-                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                        >
-                          Total Harga Beli (Rp)
-                        </label>
-                        <input
-                          id="bahan-total-harga"
-                          type="number"
-                          min="0"
-                          step="1"
-                          required
-                          value={form.total_harga_beli}
-                          onChange={(e) =>
-                            setForm((f) => ({ ...f, total_harga_beli: e.target.value }))
-                          }
-                          placeholder="30000"
-                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={form.pakai_kemasan}
+                        aria-label="Beli per Kemasan"
+                        onClick={() => handleToggleFormKemasan(!form.pakai_kemasan)}
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-[#00A2E8] focus:ring-offset-2 ${
+                          form.pakai_kemasan ? 'bg-[#00A2E8]' : 'bg-[#CBD5E1]'
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                            form.pakai_kemasan ? 'translate-x-5' : 'translate-x-0'
+                          }`}
                         />
-                      </div>
+                      </button>
                     </div>
                   </div>
-                ) : (
-                  <div className="space-y-4">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div>
-                        <label
-                          htmlFor="bahan-stok"
-                          className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                        >
-                          {form.id
-                            ? `Stok Saat Ini (${formPreview.satuanLabel})`
-                            : `Stok Awal (${formPreview.satuanLabel})`}
-                        </label>
-                        <input
-                          id="bahan-stok"
-                          type="number"
-                          step="any"
-                          required
-                          value={form.stok_curah}
-                          onChange={(e) => setForm((f) => ({ ...f, stok_curah: e.target.value }))}
-                          placeholder="1000"
-                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                        />
-                      </div>
 
-                      <div>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <label
-                            htmlFor="bahan-harga-curah"
-                            className="block text-sm font-medium text-[#0F172A]"
-                          >
-                            {form.curah_cost_mode === 'total'
-                              ? 'Total Harga Beli Awal (Rp)'
-                              : `Harga Modal / ${formPreview.satuanLabel} (Rp)`}
-                          </label>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setForm((f) => ({
-                                ...f,
-                                curah_cost_mode: f.curah_cost_mode === 'total' ? 'unit' : 'total',
-                              }))
-                            }
-                            className="text-[11px] font-semibold text-[#0077AD] hover:underline"
-                          >
-                            {form.curah_cost_mode === 'total'
-                              ? 'Isi Modal/Satuan'
-                              : 'Isi Total Beli'}
-                          </button>
+                  {/* Kolom Kanan: Input Stok, Harga Beli & Pratinjau Kalkulasi */}
+                  <div className="lg:col-span-6 space-y-3.5">
+                    {form.pakai_kemasan ? (
+                      <div className="space-y-3.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label
+                              htmlFor="bahan-nama-kemasan"
+                              className="block text-sm font-medium text-[#0F172A] mb-1"
+                            >
+                              Nama Kemasan{' '}
+                              <span className="text-xs font-normal text-[#64748B]">(opsional)</span>
+                            </label>
+                            <SearchDropdown
+                              id="bahan-nama-kemasan"
+                              value={form.nama_kemasan}
+                              onChange={(val) => setForm((f) => ({ ...f, nama_kemasan: val }))}
+                              options={packagingDropdownOptions}
+                              allowCustom
+                              clearable
+                              placeholder="Pilih atau ketik kemasan (Botol / Pack / Dus)..."
+                            />
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="bahan-isi-kemasan"
+                              className="block text-sm font-medium text-[#0F172A] mb-1"
+                            >
+                              Isi per {form.nama_kemasan.trim() || 'Kemasan'} ({formPreview.satuanLabel})
+                            </label>
+                            <input
+                              id="bahan-isi-kemasan"
+                              type="number"
+                              min="0.01"
+                              step="any"
+                              required
+                              value={form.isi_per_kemasan}
+                              onChange={(e) =>
+                                setForm((f) => ({ ...f, isi_per_kemasan: e.target.value }))
+                              }
+                              placeholder="1000"
+                              className="w-full px-3.5 py-2 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                            />
+                          </div>
                         </div>
 
-                        {form.curah_cost_mode === 'total' ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label
+                              htmlFor="bahan-qty-beli"
+                              className="block text-sm font-medium text-[#0F172A] mb-1"
+                            >
+                              Qty Beli ({form.nama_kemasan.trim() || 'Kemasan'})
+                            </label>
+                            <input
+                              id="bahan-qty-beli"
+                              type="number"
+                              step="any"
+                              required
+                              value={form.qty_beli}
+                              onChange={(e) => setForm((f) => ({ ...f, qty_beli: e.target.value }))}
+                              placeholder="1"
+                              className="w-full px-3.5 py-2 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                            />
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="bahan-total-harga"
+                              className="block text-sm font-medium text-[#0F172A] mb-1"
+                            >
+                              Total Harga Beli (Rp)
+                            </label>
+                            <input
+                              id="bahan-total-harga"
+                              type="number"
+                              min="0"
+                              step="1"
+                              required
+                              value={form.total_harga_beli}
+                              onChange={(e) =>
+                                setForm((f) => ({ ...f, total_harga_beli: e.target.value }))
+                              }
+                              placeholder="30000"
+                              className="w-full px-3.5 py-2 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-3.5">
+                        <div>
+                          <label
+                            htmlFor="bahan-stok"
+                            className="block text-sm font-medium text-[#0F172A] mb-1"
+                          >
+                            {form.id
+                              ? `Stok Saat Ini (${formPreview.satuanLabel})`
+                              : `Stok Awal (${formPreview.satuanLabel})`}
+                          </label>
                           <input
-                            id="bahan-harga-curah"
+                            id="bahan-stok"
                             type="number"
-                            min="0"
-                            step="1"
-                            required
-                            value={form.total_harga_curah}
-                            onChange={(e) =>
-                              setForm((f) => ({ ...f, total_harga_curah: e.target.value }))
-                            }
-                            placeholder="25000"
-                            className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                          />
-                        ) : (
-                          <input
-                            id="bahan-harga-curah"
-                            type="number"
-                            min="0"
                             step="any"
                             required
-                            value={form.harga_modal_satuan}
-                            onChange={(e) =>
-                              setForm((f) => ({ ...f, harga_modal_satuan: e.target.value }))
-                            }
-                            placeholder="250"
-                            className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                            value={form.stok_curah}
+                            onChange={(e) => setForm((f) => ({ ...f, stok_curah: e.target.value }))}
+                            placeholder="1000"
+                            className="w-full px-3.5 py-2 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                           />
-                        )}
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label
+                              htmlFor="bahan-harga-curah"
+                              className="block text-sm font-medium text-[#0F172A]"
+                            >
+                              {form.curah_cost_mode === 'total'
+                                ? 'Total Harga Beli Awal (Rp)'
+                                : `Harga Modal / ${formPreview.satuanLabel} (Rp)`}
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setForm((f) => ({
+                                  ...f,
+                                  curah_cost_mode: f.curah_cost_mode === 'total' ? 'unit' : 'total',
+                                }))
+                              }
+                              className="text-[11px] font-semibold text-[#0077AD] hover:underline"
+                            >
+                              {form.curah_cost_mode === 'total'
+                                ? 'Isi Modal/Satuan'
+                                : 'Isi Total Beli'}
+                            </button>
+                          </div>
+
+                          {form.curah_cost_mode === 'total' ? (
+                            <input
+                              id="bahan-harga-curah"
+                              type="number"
+                              min="0"
+                              step="1"
+                              required
+                              value={form.total_harga_curah}
+                              onChange={(e) =>
+                                setForm((f) => ({ ...f, total_harga_curah: e.target.value }))
+                              }
+                              placeholder="25000"
+                              className="w-full px-3.5 py-2 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                            />
+                          ) : (
+                            <input
+                              id="bahan-harga-curah"
+                              type="number"
+                              min="0"
+                              step="any"
+                              required
+                              value={form.harga_modal_satuan}
+                              onChange={(e) =>
+                                setForm((f) => ({ ...f, harga_modal_satuan: e.target.value }))
+                              }
+                              placeholder="250"
+                              className="w-full px-3.5 py-2 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                            />
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Real-time Calculation Preview Box */}
+                    <div className="p-3.5 rounded-xl bg-[#E8F7FE]/70 border border-[#CBEAF9] space-y-1.5 text-sm">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs font-medium text-[#475569]">Total Stok Tercatat</span>
+                        <span className="font-mono tabular-nums font-bold text-[#0F172A]">
+                          {formatNumber(formPreview.totalStok)} {formPreview.satuanLabel}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs font-medium text-[#475569]">Modal Satuan</span>
+                        <span className="font-mono tabular-nums font-bold text-[#0077AD]">
+                          {formatRupiahPrecise(formPreview.modalSatuan)} / {formPreview.satuanLabel}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-xs font-medium text-[#475569]">
+                          Peringatan Stok Menipis
+                        </span>
+                        <span className="font-mono tabular-nums font-semibold text-amber-700">
+                          &le; {formatNumber(formPreview.stokMinimum)} {formPreview.satuanLabel}
+                        </span>
                       </div>
                     </div>
-                  </div>
-                )}
-
-                {/* Real-time Calculation Preview Box */}
-                <div className="p-3.5 rounded-xl bg-[#E8F7FE]/70 border border-[#CBEAF9] space-y-1.5 text-sm">
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-xs font-medium text-[#475569]">Total Stok Tercatat</span>
-                    <span className="font-mono tabular-nums font-bold text-[#0F172A]">
-                      {formatNumber(formPreview.totalStok)} {formPreview.satuanLabel}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-xs font-medium text-[#475569]">Modal Satuan</span>
-                    <span className="font-mono tabular-nums font-bold text-[#0077AD]">
-                      {formatRupiahPrecise(formPreview.modalSatuan)} / {formPreview.satuanLabel}
-                    </span>
                   </div>
                 </div>
               </div>
 
-              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5 shrink-0">
+              <div className="px-5 sm:px-6 py-3.5 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => setFormOpen(false)}
@@ -4104,7 +4331,7 @@ export function InventoryPage({
       )}
 
       {/* Restock / Kulakan Bahan Baku Modal (Global + Per Baris + WAC) */}
-      {restockOpen && restockTarget && restockPreview && (
+      {restockOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
           role="dialog"
@@ -4141,23 +4368,27 @@ export function InventoryPage({
                   >
                     Pilih Bahan Baku
                   </label>
-                  <select
+                  <SearchDropdown
                     id="restock-bahan-select"
                     value={restockBahanId}
-                    onChange={(e) => {
-                      const next = bahanBaku.find((b) => b.id === e.target.value);
+                    onChange={(nextId) => {
+                      const next = bahanBaku.find((b) => b.id === nextId);
                       if (next) applyRestockSelection(next);
                     }}
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  >
-                    {bahanBaku.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.nama} (Stok: {formatNumber(b.stok)} {b.satuan})
-                      </option>
-                    ))}
-                  </select>
+                    options={restockBahanOptions}
+                    searchable
+                    required
+                    placeholder="Cari & pilih bahan baku..."
+                    searchPlaceholder="Cari nama atau kategori bahan..."
+                  />
                 </div>
 
+                {!restockTarget || !restockPreview ? (
+                  <div className="p-4 rounded-xl bg-[#F4F8FB] border border-dashed border-[#CBD9E6] text-xs text-[#64748B] text-center">
+                    Pilih bahan baku di atas untuk melihat stok lama, modal WAC, dan mencatat restock.
+                  </div>
+                ) : (
+                  <>
                 <div className="grid grid-cols-2 gap-3 p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] text-xs">
                   <div>
                     <span className="text-[#64748B] block">Stok Lama</span>
@@ -4380,6 +4611,8 @@ export function InventoryPage({
                     </span>
                   )}
                 </div>
+                  </>
+                )}
               </div>
 
               <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5 shrink-0">
@@ -4393,7 +4626,7 @@ export function InventoryPage({
                 </button>
                 <button
                   type="submit"
-                  disabled={savingRestock}
+                  disabled={savingRestock || !restockTarget}
                   className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors disabled:opacity-60"
                 >
                   {savingRestock && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -4406,7 +4639,7 @@ export function InventoryPage({
       )}
 
       {/* Stock Opname Bahan Baku Modal */}
-      {opnameOpen && opnameTarget && opnamePreview && (
+      {opnameOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
           role="dialog"
@@ -4456,23 +4689,27 @@ export function InventoryPage({
                   >
                     Pilih Bahan Baku
                   </label>
-                  <select
+                  <SearchDropdown
                     id="opname-bahan-select"
                     value={opnameBahanId}
-                    onChange={(e) => {
-                      const next = bahanBaku.find((b) => b.id === e.target.value);
+                    onChange={(nextId) => {
+                      const next = bahanBaku.find((b) => b.id === nextId);
                       if (next) applyOpnameSelection(next);
                     }}
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  >
-                    {bahanBaku.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.nama} (Sistem: {formatNumber(b.stok)} {b.satuan})
-                      </option>
-                    ))}
-                  </select>
+                    options={opnameBahanOptions}
+                    searchable
+                    required
+                    placeholder="Cari & pilih bahan baku..."
+                    searchPlaceholder="Cari nama bahan baku..."
+                  />
                 </div>
 
+                {!opnameTarget || !opnamePreview ? (
+                  <div className="p-4 rounded-xl bg-[#F4F8FB] border border-dashed border-[#CBD9E6] text-xs text-[#64748B] text-center">
+                    Pilih bahan baku di atas untuk melihat stok tercatat di sistem dan mencatat hasil hitung fisik.
+                  </div>
+                ) : (
+                  <>
                 <div className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] flex items-center justify-between gap-3 text-xs">
                   <div>
                     <span className="text-[#64748B] block">Stok Tercatat di Sistem</span>
@@ -4566,18 +4803,14 @@ export function InventoryPage({
                   >
                     Alasan / Keterangan Opname
                   </label>
-                  <select
+                  <SearchDropdown
                     id="opname-reason"
                     value={opnameReason}
-                    onChange={(e) => setOpnameReason(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  >
-                    {OPNAME_REASON_OPTIONS.map((reason) => (
-                      <option key={reason} value={reason}>
-                        {reason}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setOpnameReason}
+                    options={opnameReasonDropdownOptions}
+                    searchable={false}
+                    placeholder="Pilih alasan opname..."
+                  />
                 </div>
 
                 <div>
@@ -4597,6 +4830,8 @@ export function InventoryPage({
                     className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                   />
                 </div>
+                  </>
+                )}
               </div>
 
               <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5 shrink-0">
@@ -4610,7 +4845,7 @@ export function InventoryPage({
                 </button>
                 <button
                   type="submit"
-                  disabled={savingOpname}
+                  disabled={savingOpname || !opnameTarget}
                   className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors disabled:opacity-60"
                 >
                   {savingOpname && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -4830,18 +5065,14 @@ export function InventoryPage({
                   >
                     Alasan Opname
                   </label>
-                  <select
+                  <SearchDropdown
                     id="inv-menu-opname-reason"
                     value={menuOpnameReason}
-                    onChange={(e) => setMenuOpnameReason(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
-                  >
-                    {OPNAME_REASON_OPTIONS.map((reason) => (
-                      <option key={reason} value={reason}>
-                        {reason}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setMenuOpnameReason}
+                    options={opnameReasonDropdownOptions}
+                    searchable={false}
+                    placeholder="Pilih alasan opname..."
+                  />
                 </div>
 
                 <div>
@@ -4940,20 +5171,15 @@ export function InventoryPage({
                   >
                     Kategori
                   </label>
-                  <input
+                  <SearchDropdown
                     id="inv-menu-edit-kategori"
-                    type="text"
-                    list="inv-retail-category-list"
                     value={menuEditKategori}
-                    onChange={(e) => setMenuEditKategori(e.target.value)}
-                    placeholder="Umum"
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                    onChange={setMenuEditKategori}
+                    options={retailCategorySuggestions.map((cat) => ({ value: cat, label: cat }))}
+                    allowCustom
+                    clearable
+                    placeholder="Pilih atau ketik kategori..."
                   />
-                  <datalist id="inv-retail-category-list">
-                    {retailCategorySuggestions.map((cat) => (
-                      <option key={cat} value={cat} />
-                    ))}
-                  </datalist>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
@@ -5111,41 +5337,20 @@ export function InventoryPage({
                   >
                     Sumber Item
                   </label>
-                  <select
+                  <SearchDropdown
                     id="inv-waste-source-type"
                     value={wasteSourceType}
-                    onChange={(e) => {
-                      const nextType = e.target.value as 'manual' | 'bahan' | 'menu';
+                    onChange={(val) => {
+                      const nextType = val as 'manual' | 'bahan' | 'menu';
                       setWasteSourceType(nextType);
-                      const qtyNum = Number(wasteJumlah) || 1;
-                      if (nextType === 'bahan' && bahanBaku.length > 0) {
-                        const first = bahanBaku[0];
-                        setWasteSourceId(first.id);
-                        setWasteNamaItem(first.nama);
-                        setWasteSatuan(first.satuan || 'gram');
-                        setWasteKerugian(
-                          String(Math.round(qtyNum * Number(first.harga_modal_satuan ?? 0)))
-                        );
-                      } else if (nextType === 'menu') {
-                        if (produkJadiMenus.length > 0) {
-                          const first = produkJadiMenus[0];
-                          setWasteSourceId(first.id);
-                          setWasteNamaItem(first.nama);
-                          setWasteSatuan('pcs');
-                          setWasteKerugian(String(Math.round(qtyNum * Number(first.hpp ?? 0))));
-                        } else {
-                          setWasteSourceId('');
-                        }
-                      } else {
-                        setWasteSourceId('');
-                      }
+                      setWasteSourceId('');
+                      setWasteNamaItem('');
+                      setWasteSatuan(nextType === 'menu' ? 'pcs' : '');
+                      setWasteKerugian('');
                     }}
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  >
-                    <option value="bahan">Bahan Baku ({bahanBaku.length})</option>
-                    <option value="menu">Menu Produk Retail ({produkJadiMenus.length})</option>
-                    <option value="manual">Input Manual</option>
-                  </select>
+                    options={wasteSourceTypeOptions}
+                    searchable={false}
+                  />
                 </div>
 
                 {wasteSourceType === 'bahan' && bahanBaku.length > 0 && (
@@ -5156,29 +5361,27 @@ export function InventoryPage({
                     >
                       Pilih Bahan Baku
                     </label>
-                    <select
+                    <SearchDropdown
                       id="inv-waste-bahan-select"
                       value={wasteSourceId}
-                      onChange={(e) => {
-                        const b = bahanBaku.find((item) => item.id === e.target.value);
-                        setWasteSourceId(e.target.value);
+                      onChange={(nextId) => {
+                        const b = bahanBaku.find((item) => item.id === nextId);
+                        setWasteSourceId(nextId);
                         if (b) {
                           const qtyNum = Number(wasteJumlah) || 1;
                           setWasteNamaItem(b.nama);
-                          setWasteSatuan(b.satuan || 'gram');
+                          setWasteSatuan(b.satuan || '');
+                          if (!wasteJumlah.trim()) setWasteJumlah('1');
                           setWasteKerugian(
                             String(Math.round(qtyNum * Number(b.harga_modal_satuan ?? 0)))
                           );
                         }
                       }}
-                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
-                    >
-                      {bahanBaku.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.nama} (Stok: {formatNumber(b.stok)} {b.satuan})
-                        </option>
-                      ))}
-                    </select>
+                      options={restockBahanOptions}
+                      searchable
+                      placeholder="Cari & pilih bahan baku..."
+                      searchPlaceholder="Cari nama bahan baku..."
+                    />
                   </div>
                 )}
 
@@ -5190,27 +5393,25 @@ export function InventoryPage({
                     >
                       Pilih Produk Retail
                     </label>
-                    <select
+                    <SearchDropdown
                       id="inv-waste-menu-select"
                       value={wasteSourceId}
-                      onChange={(e) => {
-                        const m = menus.find((item) => item.id === e.target.value);
-                        setWasteSourceId(e.target.value);
+                      onChange={(nextId) => {
+                        const m = menus.find((item) => item.id === nextId);
+                        setWasteSourceId(nextId);
                         if (m) {
                           const qtyNum = Number(wasteJumlah) || 1;
                           setWasteNamaItem(m.nama);
                           setWasteSatuan('pcs');
+                          if (!wasteJumlah.trim()) setWasteJumlah('1');
                           setWasteKerugian(String(Math.round(qtyNum * Number(m.hpp ?? 0))));
                         }
                       }}
-                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
-                    >
-                      {produkJadiMenus.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.nama} (Stok: {formatNumber(m.stok_langsung)} pcs)
-                        </option>
-                      ))}
-                    </select>
+                      options={retailMenuOptions}
+                      searchable
+                      placeholder="Cari & pilih produk retail..."
+                      searchPlaceholder="Cari nama produk retail..."
+                    />
                   </div>
                 )}
 
