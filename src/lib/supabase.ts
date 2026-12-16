@@ -220,6 +220,39 @@ export function normalizeBahanKategori(kategori?: string | null): string {
   return trimmed || DEFAULT_BAHAN_KATEGORI;
 }
 
+export const STANDARD_BAHAN_UNITS = [
+  'gram',
+  'kg',
+  'ml',
+  'liter',
+  'pcs',
+  'biji',
+  'pack',
+  'botol',
+  'sachet',
+  'lembar',
+] as const;
+
+export function normalizeBahanSatuan(
+  rawSatuan?: string | null,
+  fallback = 'gram'
+): string {
+  const trimmed = (rawSatuan ?? '').trim();
+  if (!trimmed) return fallback;
+  const lower = trimmed.toLowerCase();
+  if (['gram', 'grams', 'gr', 'g', 'gm'].includes(lower)) return 'gram';
+  if (['kg', 'kgs', 'kilogram', 'kilo'].includes(lower)) return 'kg';
+  if (['ml', 'cc', 'mililiter', 'milliliter'].includes(lower)) return 'ml';
+  if (['l', 'ltr', 'liter', 'litre', 'liters'].includes(lower)) return 'liter';
+  if (['pcs', 'pc', 'buah', 'bh', 'unit', 'potong', 'ptg'].includes(lower)) return 'pcs';
+  if (['biji', 'bj', 'butir', 'btr'].includes(lower)) return 'biji';
+  if (['pack', 'pak', 'pck', 'bungkus', 'bks'].includes(lower)) return 'pack';
+  if (['botol', 'btl'].includes(lower)) return 'botol';
+  if (['sachet', 'sch', 'saset'].includes(lower)) return 'sachet';
+  if (['lembar', 'lbr', 'sheet'].includes(lower)) return 'lembar';
+  return lower;
+}
+
 export interface BahanBaku {
   id: string;
   cloud_id?: string | null;
@@ -228,6 +261,7 @@ export interface BahanBaku {
   nama: string;
   kategori?: string | null;
   satuan: string;
+  unit?: string | null;
   stok: number;
   stok_minimum?: number | null;
   batas_stok_menipis?: number | null;
@@ -706,6 +740,7 @@ const COLUMN_ALIAS_MAP: Record<string, string> = {
   hpp: 'harga_modal',
   stok_langsung: 'stok',
   stok_minimum: 'min_stok',
+  satuan: 'unit',
   pin_owner: 'owner_pin',
   perubahan: 'jumlah_perubahan',
   keterangan: 'catatan',
@@ -810,6 +845,19 @@ function sanitizeBahanBakuMutationPayload(
   payload: Record<string, unknown>
 ): Record<string, unknown> {
   const working = { ...payload };
+  const hasUnitField = 'satuan' in working || 'unit' in working;
+  if (operation === 'insert' || operation === 'upsert' || hasUnitField) {
+    const rawUnit =
+      typeof working.satuan === 'string'
+        ? working.satuan
+        : typeof working.unit === 'string'
+          ? working.unit
+          : '';
+    const normalizedSatuan = normalizeBahanSatuan(rawUnit, 'gram');
+    working.satuan = normalizedSatuan;
+    working.unit = normalizedSatuan;
+  }
+
   const hasMinField =
     'stok_minimum' in working ||
     'batas_stok_menipis' in working ||

@@ -19,6 +19,7 @@ import {
   isMenuAvailable,
   normalizeBahanBakuFields,
   normalizeBahanKategori,
+  normalizeBahanSatuan,
   readBahanMinStockOverride,
   supabase,
   type AddOn,
@@ -115,9 +116,13 @@ const normalizeBahanBaku = (b: BahanBaku): BahanBaku => {
       : null;
   const resolvedMin = parsedCloudMin ?? fallbackMin ?? 0;
 
+  const normalizedSatuan = normalizeBahanSatuan(b.satuan ?? b.unit, 'gram');
+
   return {
     ...b,
     kategori: normalizeBahanKategori(b.kategori),
+    satuan: normalizedSatuan,
+    unit: normalizedSatuan,
     stok_minimum: resolvedMin,
     batas_stok_menipis: resolvedMin,
     harga_modal_satuan: Number(b.harga_modal_satuan ?? b.harga_beli_per_satuan ?? 0),

@@ -25,6 +25,7 @@ import {
   getErrorMessage,
   getMenuLowStockThreshold,
   isMenuAvailable,
+  normalizeBahanSatuan,
   sesuaikanStokMenu,
   updateRecordExact,
   type AddOn,
@@ -274,12 +275,15 @@ export function MenuPage({
 
   const bahanDropdownOptions = useMemo<SearchDropdownOption[]>(
     () =>
-      bahanBaku.map((b) => ({
-        value: b.id,
-        label: b.nama,
-        sublabel: `Stok: ${formatNumber(b.stok)} ${b.satuan} · ${formatRupiah(b.harga_modal_satuan)}/${b.satuan}`,
-        keywords: `${b.kategori ?? ''} ${b.satuan ?? ''}`,
-      })),
+      bahanBaku.map((b) => {
+        const unitLabel = normalizeBahanSatuan(b.satuan ?? b.unit, 'gram');
+        return {
+          value: b.id,
+          label: b.nama,
+          sublabel: `Stok: ${formatNumber(b.stok)} ${unitLabel} · ${formatRupiah(b.harga_modal_satuan)}/${unitLabel}`,
+          keywords: `${b.kategori ?? ''} ${unitLabel}`,
+        };
+      }),
     [bahanBaku]
   );
 
@@ -1820,7 +1824,9 @@ export function MenuPage({
                                       className="w-24 sm:w-28 shrink-0 px-2.5 py-1.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg text-xs font-mono text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                                     />
                                     <span className="text-xs text-[#64748B] w-12 shrink-0 truncate">
-                                      {selectedB?.satuan || ''}
+                                      {selectedB
+                                        ? normalizeBahanSatuan(selectedB.satuan ?? selectedB.unit, 'gram')
+                                        : ''}
                                     </span>
                                     <button
                                       type="button"
@@ -1848,8 +1854,9 @@ export function MenuPage({
                                             : 'text-[#0077AD] font-medium'
                                         }
                                       >
-                                        Sisa {formatNumber(stokBahan)} {selectedB.satuan} (cukup{' '}
-                                        {formatNumber(rowPortions)} porsi)
+                                        Sisa {formatNumber(stokBahan)}{' '}
+                                        {normalizeBahanSatuan(selectedB.satuan ?? selectedB.unit, 'gram')}{' '}
+                                        (cukup {formatNumber(rowPortions)} porsi)
                                       </span>
                                     </div>
                                   )}

@@ -35,8 +35,10 @@ import {
   isMenuAvailable,
   normalizeBahanBakuFields,
   normalizeBahanKategori,
+  normalizeBahanSatuan,
   sesuaikanStokBahan,
   sesuaikanStokMenu,
+  STANDARD_BAHAN_UNITS,
   supabase,
   updateRecordExact,
   writeBahanMinStockOverride,
@@ -75,7 +77,6 @@ type StockFilterMode = 'all' | 'critical' | 'low' | 'empty';
 type BulkOpnameFilter = 'all' | 'filled' | 'diff' | 'critical';
 type LogActivityCategory = 'ALL' | 'MASUK' | 'KELUAR' | 'OPNAME' | 'KOREKSI' | 'WASTE';
 
-const UNIT_SUGGESTIONS = ['gram', 'ml', 'kg', 'liter', 'pcs', 'pack', 'botol', 'kaleng'];
 const PACKAGING_SUGGESTIONS = ['Botol', 'Pack', 'Dus', 'Karton', 'Kaleng', 'Box', 'Pouch'];
 const OPNAME_REASON_OPTIONS = [
   'Audit Stok Rutin',
@@ -565,10 +566,22 @@ export function InventoryPage({
     return Array.from(set);
   }, [menus]);
 
-  const unitDropdownOptions = useMemo<SearchDropdownOption[]>(
-    () => UNIT_SUGGESTIONS.map((u) => ({ value: u, label: u })),
-    []
-  );
+  const unitDropdownOptions = useMemo<SearchDropdownOption[]>(() => {
+    const base: SearchDropdownOption[] = STANDARD_BAHAN_UNITS.map((u) => ({
+      value: u,
+      label: u,
+    }));
+    const normalizedCurrent = form.satuan.trim()
+      ? normalizeBahanSatuan(form.satuan, '')
+      : '';
+    if (
+      normalizedCurrent &&
+      !(STANDARD_BAHAN_UNITS as readonly string[]).includes(normalizedCurrent)
+    ) {
+      base.push({ value: normalizedCurrent, label: normalizedCurrent });
+    }
+    return base;
+  }, [form.satuan]);
 
   const packagingDropdownOptions = useMemo<SearchDropdownOption[]>(
     () => PACKAGING_SUGGESTIONS.map((p) => ({ value: p, label: p })),
@@ -1343,7 +1356,7 @@ export function InventoryPage({
       local_id: item.local_id ?? null,
       nama: item.nama || '',
       kategori: normalizeBahanKategori(item.kategori),
-      satuan: item.satuan || 'gram',
+      satuan: normalizeBahanSatuan(item.satuan ?? item.unit, 'gram'),
       pakai_kemasan: normalizedPkg.pakai_kemasan,
       nama_kemasan: normalizedPkg.pakai_kemasan ? normalizedPkg.nama_kemasan : '',
       isi_per_kemasan: String(normalizedPkg.pakai_kemasan ? isi : 1000),
@@ -1496,7 +1509,7 @@ export function InventoryPage({
     }
 
     const kategori = normalizeBahanKategori(rawKategori);
-    const satuan = rawSatuan;
+    const satuan = normalizeBahanSatuan(rawSatuan, 'gram');
 
     if (form.pakai_kemasan && !formPreview.isiValid) {
       onNotify('error', 'Isi per kemasan harus lebih dari 0.');
@@ -1511,7 +1524,7 @@ export function InventoryPage({
 
     const stok = Number.isFinite(formPreview.totalStok) ? formPreview.totalStok : 0;
     const hargaModal = Math.max(0, formPreview.modalSatuan);
-    const stokMinimum = formPreview.stokMinimum;
+    const stokMinimum = Math.max(0, Number(formPreview.stokMinimum) || 0);
 
     setSavingForm(true);
     try {
@@ -1534,6 +1547,7 @@ export function InventoryPage({
           nama,
           kategori,
           satuan,
+          unit: satuan,
           stok_minimum: stokMinimum,
           batas_stok_menipis: stokMinimum,
           harga_modal_satuan: hargaModal,
@@ -1555,7 +1569,7 @@ export function InventoryPage({
           },
           userId,
           updatePayload,
-          { aliasOverrides: { stok_minimum: 'min_stok' } }
+          { aliasOverrides: { stok_minimum: 'min_stok', satuan: 'unit' } }
         );
 
         const resolvedIdentity = {
@@ -1603,6 +1617,7 @@ export function InventoryPage({
             nama,
             kategori,
             satuan,
+            unit: satuan,
             stok,
             stok_minimum: stokMinimum,
             batas_stok_menipis: stokMinimum,
@@ -1612,7 +1627,7 @@ export function InventoryPage({
             isi_per_kemasan: pkgFields.isi_per_kemasan,
             updated_at: nowIso,
           },
-          { aliasOverrides: { stok_minimum: 'min_stok' }, returning: true }
+          { aliasOverrides: { stok_minimum: 'min_stok', satuan: 'unit' }, returning: true }
         );
         const insertedRow = insertedRows[0] ?? {};
         const resolvedIdentity = {
@@ -4040,7 +4055,7 @@ export function InventoryPage({
                           allowCustom
                           clearable
                           required
-                          placeholder="Pilih atau ketik satuan (ml, gram, pcs)..."
+                          placeholder="Pilih satuan (gram, kg, ml, pcs)..."
                         />
                       </div>
 
