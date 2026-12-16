@@ -230,6 +230,7 @@ export interface BahanBaku {
   satuan: string;
   stok: number;
   stok_minimum?: number | null;
+  batas_stok_menipis?: number | null;
   min_stok?: number | null;
   harga_modal_satuan: number;
   harga_beli_per_satuan?: number | null;
@@ -804,6 +805,38 @@ function sanitizeMenuMutationPayload(
   return working;
 }
 
+function sanitizeBahanBakuMutationPayload(
+  operation: 'insert' | 'upsert' | 'update',
+  payload: Record<string, unknown>
+): Record<string, unknown> {
+  const working = { ...payload };
+  const hasMinField =
+    'stok_minimum' in working ||
+    'batas_stok_menipis' in working ||
+    'min_stok' in working;
+
+  if (operation === 'insert' || operation === 'upsert' || hasMinField) {
+    const resolvedMin = Math.max(
+      0,
+      toSafeMenuNumber(
+        working.stok_minimum ?? working.batas_stok_menipis ?? working.min_stok,
+        0
+      )
+    );
+    working.stok_minimum = resolvedMin;
+    working.batas_stok_menipis = resolvedMin;
+    if ('min_stok' in working) {
+      working.min_stok = resolvedMin;
+    }
+  }
+
+  if (typeof working.updated_at !== 'string' || !working.updated_at.trim()) {
+    working.updated_at = new Date().toISOString();
+  }
+
+  return working;
+}
+
 export async function adaptiveMutate(
   operation: 'insert' | 'upsert' | 'update',
   table: string,
@@ -816,7 +849,11 @@ export async function adaptiveMutate(
   }
 ): Promise<Record<string, unknown>[]> {
   const working =
-    table === 'menus' ? sanitizeMenuMutationPayload(operation, payload) : { ...payload };
+    table === 'menus'
+      ? sanitizeMenuMutationPayload(operation, payload)
+      : table === 'bahan_baku'
+        ? sanitizeBahanBakuMutationPayload(operation, payload)
+        : { ...payload };
   const aliases = { ...COLUMN_ALIAS_MAP, ...(options?.aliasOverrides ?? {}) };
   const maxAttempts = Math.max(40, Object.keys(working).length * 2 + 5);
 

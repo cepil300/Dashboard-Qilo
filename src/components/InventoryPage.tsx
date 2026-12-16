@@ -132,8 +132,12 @@ function formatRupiahPrecise(amount: number | null | undefined): string {
   return `${sign}Rp ${rounded.toLocaleString('id-ID', { maximumFractionDigits: 2 })}`;
 }
 
-function getBahanThreshold(item: Pick<BahanBaku, 'satuan' | 'stok_minimum' | 'min_stok'>): number {
-  const customMin = Number(item.stok_minimum ?? item.min_stok ?? NaN);
+function getBahanThreshold(
+  item: Pick<BahanBaku, 'satuan' | 'stok_minimum' | 'batas_stok_menipis' | 'min_stok'>
+): number {
+  const customMin = Number(
+    item.stok_minimum ?? item.batas_stok_menipis ?? item.min_stok ?? 0
+  );
   if (Number.isFinite(customMin) && customMin >= 0) return customMin;
   return getLowStockThreshold(item.satuan);
 }
@@ -1531,6 +1535,7 @@ export function InventoryPage({
           kategori,
           satuan,
           stok_minimum: stokMinimum,
+          batas_stok_menipis: stokMinimum,
           harga_modal_satuan: hargaModal,
           pakai_kemasan: pkgFields.pakai_kemasan,
           nama_kemasan: pkgFields.nama_kemasan,
@@ -1565,7 +1570,9 @@ export function InventoryPage({
               : existingItem?.local_id ?? localId,
         };
         minStockSavedToCloud =
-          'stok_minimum' in updatedRow || 'min_stok' in updatedRow;
+          'stok_minimum' in updatedRow ||
+          'batas_stok_menipis' in updatedRow ||
+          'min_stok' in updatedRow;
         if (minStockSavedToCloud) {
           clearBahanMinStockOverride(userId, resolvedIdentity);
         } else {
@@ -1598,6 +1605,7 @@ export function InventoryPage({
             satuan,
             stok,
             stok_minimum: stokMinimum,
+            batas_stok_menipis: stokMinimum,
             harga_modal_satuan: hargaModal,
             pakai_kemasan: pkgFields.pakai_kemasan,
             nama_kemasan: pkgFields.nama_kemasan,
@@ -1615,7 +1623,9 @@ export function InventoryPage({
             typeof insertedRow.local_id === 'number' ? insertedRow.local_id : localId,
         };
         minStockSavedToCloud =
-          'stok_minimum' in insertedRow || 'min_stok' in insertedRow;
+          'stok_minimum' in insertedRow ||
+          'batas_stok_menipis' in insertedRow ||
+          'min_stok' in insertedRow;
         if (minStockSavedToCloud) {
           clearBahanMinStockOverride(userId, resolvedIdentity);
         } else {

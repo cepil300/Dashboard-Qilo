@@ -100,25 +100,26 @@ function resolvePublicOnlineMenuRoute(): PublicOnlineMenuRoute | null {
 }
 
 const normalizeBahanBaku = (b: BahanBaku): BahanBaku => {
-  const cloudMin =
-    b.stok_minimum !== undefined && b.stok_minimum !== null
-      ? Number(b.stok_minimum)
-      : b.min_stok !== undefined && b.min_stok !== null
-        ? Number(b.min_stok)
-        : null;
+  const rawCloudMin = b.stok_minimum ?? b.batas_stok_menipis ?? b.min_stok;
+  const parsedCloudMin =
+    rawCloudMin !== undefined && rawCloudMin !== null && Number.isFinite(Number(rawCloudMin))
+      ? Math.max(0, Number(rawCloudMin))
+      : null;
   const fallbackMin =
-    cloudMin === null
+    parsedCloudMin === null
       ? readBahanMinStockOverride(b.user_id, {
           id: b.id,
           cloud_id: b.cloud_id,
           local_id: b.local_id,
         })
       : null;
+  const resolvedMin = parsedCloudMin ?? fallbackMin ?? 0;
 
   return {
     ...b,
     kategori: normalizeBahanKategori(b.kategori),
-    stok_minimum: cloudMin ?? fallbackMin,
+    stok_minimum: resolvedMin,
+    batas_stok_menipis: resolvedMin,
     harga_modal_satuan: Number(b.harga_modal_satuan ?? b.harga_beli_per_satuan ?? 0),
     ...normalizeBahanBakuFields(b),
   };
@@ -663,7 +664,13 @@ export default function App() {
 
   const lowStockCount = useMemo(
     () =>
-      bahanBaku.filter((b) => isLowStock(b.stok, b.satuan, b.stok_minimum ?? b.min_stok)).length,
+      bahanBaku.filter((b) =>
+        isLowStock(
+          b.stok,
+          b.satuan,
+          b.stok_minimum ?? b.batas_stok_menipis ?? b.min_stok ?? 0
+        )
+      ).length,
     [bahanBaku]
   );
 
