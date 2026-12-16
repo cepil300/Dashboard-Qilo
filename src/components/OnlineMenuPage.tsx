@@ -6,10 +6,12 @@ import {
   Download,
   ExternalLink,
   Eye,
+  Palette,
   QrCode,
   RefreshCw,
   ShoppingBag,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   deleteRecord,
@@ -21,6 +23,7 @@ import {
   type Kategori,
   type MenuAddOnCrossRef,
   type MenuItem,
+  type OnlineMenuTheme,
   type Profile,
   type ResepMenu,
 } from '../lib/supabase';
@@ -49,7 +52,10 @@ interface OnlineMenuPageProps {
   addOns: AddOn[];
   menuAddOns: MenuAddOnCrossRef[];
   holdOrders: HoldOrder[];
+  selectedTheme: OnlineMenuTheme;
+  savingTheme?: boolean;
   syncing?: boolean;
+  onThemeChange: (theme: OnlineMenuTheme) => Promise<void> | void;
   onRefresh: () => Promise<void>;
   onOpenPreview: (tableParam: string) => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
@@ -65,7 +71,10 @@ export function OnlineMenuPage({
   addOns,
   menuAddOns,
   holdOrders,
+  selectedTheme,
+  savingTheme = false,
   syncing = false,
+  onThemeChange,
   onRefresh,
   onOpenPreview,
   onNotify,
@@ -76,14 +85,33 @@ export function OnlineMenuPage({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [deleteHoldTarget, setDeleteHoldTarget] = useState<HoldOrder | null>(null);
   const [deletingHold, setDeletingHold] = useState(false);
+  const [themeModalOpen, setThemeModalOpen] = useState(false);
 
   const storeName = profile?.nama_toko?.trim() || 'Kedai Qilo POS';
   const cleanTable = tableInput.trim();
+  const activeThemeLabel =
+    selectedTheme === 'neobrutalism'
+      ? 'Neobrutalism'
+      : selectedTheme === 'botanical'
+        ? 'Forest Botanical'
+        : 'Clean Modern';
+
+  useEffect(() => {
+    if (!themeModalOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setThemeModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [themeModalOpen]);
 
   useEffect(() => {
     let active = true;
     encodeCatalogSnapshot({
       profile,
+      theme: selectedTheme,
       kategoriList,
       menus,
       addOns,
@@ -100,7 +128,7 @@ export function OnlineMenuPage({
     return () => {
       active = false;
     };
-  }, [profile, kategoriList, menus, addOns, menuAddOns, resepMenu, bahanBaku]);
+  }, [profile, selectedTheme, kategoriList, menus, addOns, menuAddOns, resepMenu, bahanBaku]);
 
   const onlineMenuUrl = useMemo(() => {
     const origin =
@@ -112,11 +140,14 @@ export function OnlineMenuPage({
     if (cleanTable) {
       url.searchParams.set('meja', cleanTable);
     }
+    if (selectedTheme !== 'clean') {
+      url.searchParams.set('tema', selectedTheme);
+    }
     if (snapshotHash && snapshotHash.length <= 2400) {
       url.hash = `c=${snapshotHash}`;
     }
     return url.toString();
-  }, [userId, cleanTable, snapshotHash]);
+  }, [userId, cleanTable, selectedTheme, snapshotHash]);
 
   useEffect(() => {
     let active = true;
@@ -263,6 +294,28 @@ export function OnlineMenuPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => setThemeModalOpen(true)}
+            title={`Atur Tema Tampilan (${activeThemeLabel})`}
+            aria-label={`Atur Tema Tampilan Menu Online (${activeThemeLabel})`}
+            aria-haspopup="dialog"
+            aria-expanded={themeModalOpen}
+            className="relative inline-flex items-center justify-center w-10 h-10 bg-white hover:bg-[#F4F8FB] text-[#0F172A] border border-[#CBD9E6] hover:border-[#00A2E8] rounded-xl transition-colors shrink-0"
+          >
+            <Palette className="w-4 h-4 text-[#0077AD]" />
+            <span
+              aria-hidden="true"
+              className={`absolute -top-1 -right-1 w-3 h-3 rounded-full border-2 border-white ${
+                selectedTheme === 'neobrutalism'
+                  ? 'bg-[#FFD60A] ring-1 ring-[#111827]'
+                  : selectedTheme === 'botanical'
+                    ? 'bg-[#164427]'
+                    : 'bg-[#00A2E8]'
+              }`}
+            />
+          </button>
+
           <button
             type="button"
             onClick={() => onOpenPreview(cleanTable)}
@@ -419,6 +472,254 @@ export function OnlineMenuPage({
           </button>
         </section>
       </div>
+
+      {/* Theme Selector Modal (triggered by Palette icon button) */}
+      {themeModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="online-menu-theme-modal-title"
+          onClick={() => setThemeModalOpen(false)}
+          className="fixed inset-0 z-50 bg-[#0F172A]/45 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-4xl max-h-[90vh] overflow-y-auto bg-white border border-[#DCE7F0] rounded-2xl shadow-2xl p-5 sm:p-6 space-y-5"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#E8F7FE] border border-[#CBEAF9] flex items-center justify-center shrink-0 text-[#00A2E8]">
+                  <Palette className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2
+                    id="online-menu-theme-modal-title"
+                    className="text-base sm:text-lg font-bold text-[#0F172A]"
+                  >
+                    Tema Tampilan Menu Online
+                  </h2>
+                  <p className="text-xs text-[#475569] mt-0.5">
+                    Pilih gaya visual halaman menu digital pelanggan. Tautan, QR Code, dan pratinjau langsung mengikuti tema aktif.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {savingTheme && (
+                  <span className="text-xs font-medium text-[#0077AD]">
+                    Menyimpan...
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setThemeModalOpen(false)}
+                  aria-label="Tutup pengaturan tema"
+                  className="p-2 rounded-xl text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB] transition-colors"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {/* Theme 1: Clean Modern (Default) */}
+              <button
+                type="button"
+                disabled={savingTheme}
+                onClick={() => onThemeChange('clean')}
+                aria-pressed={selectedTheme === 'clean'}
+                className={`text-left rounded-2xl border p-4 transition-all flex flex-col gap-3 ${
+                  selectedTheme === 'clean'
+                    ? 'border-[#00A2E8] bg-[#F4FAFE] ring-2 ring-[#00A2E8]/20'
+                    : 'border-[#DCE7F0] bg-white hover:border-[#94D4F4]'
+                }`}
+              >
+                {/* Mini Visual Swatch: Clean */}
+                <div className="theme-swatch-keep-light w-full rounded-xl bg-[#F4F8FB] border border-[#DCE7F0] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between bg-white border border-[#DCE7F0] rounded-lg px-2.5 py-1.5">
+                    <span className="text-[11px] font-bold text-[#0F172A] truncate">
+                      {storeName}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-md bg-[#00A2E8] text-white text-[10px] font-semibold">
+                      Keranjang (2)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="bg-white border border-[#DCE7F0] rounded-lg p-2 flex items-center justify-between gap-1.5">
+                      <div className="min-w-0">
+                        <div className="h-2 w-12 bg-[#0F172A]/80 rounded mb-1" />
+                        <div className="h-1.5 w-8 bg-[#64748B]/50 rounded" />
+                      </div>
+                      <span className="px-1.5 py-0.5 rounded bg-[#00A2E8] text-white text-[9px] font-semibold shrink-0">
+                        + Tambah
+                      </span>
+                    </div>
+                    <div className="bg-white border border-[#DCE7F0] rounded-lg p-2 flex items-center justify-between gap-1.5">
+                      <div className="min-w-0">
+                        <div className="h-2 w-10 bg-[#0F172A]/80 rounded mb-1" />
+                        <div className="h-1.5 w-8 bg-[#64748B]/50 rounded" />
+                      </div>
+                      <span className="px-1.5 py-0.5 rounded bg-[#00A2E8] text-white text-[9px] font-semibold shrink-0">
+                        + Tambah
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <span className="text-sm font-bold text-[#0F172A] block">
+                      Clean Modern (Default)
+                    </span>
+                    <span className="text-xs text-[#475569] block mt-0.5">
+                      Tampilan bersih bernuansa biru langit yang rapi, ringan, dan familiar.
+                    </span>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 whitespace-nowrap ${
+                      selectedTheme === 'clean'
+                        ? 'bg-[#00A2E8] text-white'
+                        : 'bg-[#F4F8FB] text-[#64748B] border border-[#DCE7F0]'
+                    }`}
+                  >
+                    {selectedTheme === 'clean' ? 'Aktif' : 'Pilih'}
+                  </span>
+                </div>
+              </button>
+
+              {/* Theme 2: Neobrutalism */}
+              <button
+                type="button"
+                disabled={savingTheme}
+                onClick={() => onThemeChange('neobrutalism')}
+                aria-pressed={selectedTheme === 'neobrutalism'}
+                className={`text-left rounded-2xl border p-4 transition-all flex flex-col gap-3 ${
+                  selectedTheme === 'neobrutalism'
+                    ? 'border-[#111827] bg-[#FFFDF4] ring-2 ring-[#111827]/15'
+                    : 'border-[#DCE7F0] bg-white hover:border-[#94A3B8]'
+                }`}
+              >
+                {/* Mini Visual Swatch: Neobrutalism */}
+                <div className="theme-swatch-keep-light w-full rounded-xl bg-[#FFFDF4] border-2 border-[#111827] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between bg-white border-2 border-[#111827] rounded-md px-2.5 py-1.5 shadow-[2px_2px_0px_#111827]">
+                    <span className="text-[11px] font-extrabold text-[#111827] truncate uppercase tracking-tight">
+                      {storeName}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-[#FFD60A] border-2 border-[#111827] text-[#111827] text-[10px] font-extrabold">
+                      Keranjang (2)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="bg-white border-2 border-[#111827] rounded-md p-2 shadow-[2px_2px_0px_#111827] flex items-center justify-between gap-1.5">
+                      <div className="min-w-0">
+                        <div className="h-2 w-12 bg-[#111827] rounded-xs mb-1" />
+                        <div className="h-1.5 w-8 bg-[#111827]/45 rounded-xs" />
+                      </div>
+                      <span className="px-1.5 py-0.5 rounded bg-[#FFD60A] border border-[#111827] text-[#111827] text-[9px] font-extrabold shrink-0">
+                        + Tambah
+                      </span>
+                    </div>
+                    <div className="bg-white border-2 border-[#111827] rounded-md p-2 shadow-[2px_2px_0px_#111827] flex items-center justify-between gap-1.5">
+                      <div className="min-w-0">
+                        <div className="h-2 w-10 bg-[#111827] rounded-xs mb-1" />
+                        <div className="h-1.5 w-8 bg-[#111827]/45 rounded-xs" />
+                      </div>
+                      <span className="px-1.5 py-0.5 rounded bg-[#38BDF8] border border-[#111827] text-[#111827] text-[9px] font-extrabold shrink-0">
+                        + Opsi
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <span className="text-sm font-bold text-[#0F172A] block">
+                      Neobrutalism
+                    </span>
+                    <span className="text-xs text-[#475569] block mt-0.5">
+                      Garis tepi hitam tegas, bayangan offset solid, dan aksen kuning kontras tinggi.
+                    </span>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 whitespace-nowrap ${
+                      selectedTheme === 'neobrutalism'
+                        ? 'bg-[#FFD60A] text-[#111827] border-2 border-[#111827]'
+                        : 'bg-[#F4F8FB] text-[#64748B] border border-[#DCE7F0]'
+                    }`}
+                  >
+                    {selectedTheme === 'neobrutalism' ? 'Aktif' : 'Pilih'}
+                  </span>
+                </div>
+              </button>
+
+              {/* Theme 3: Forest Botanical */}
+              <button
+                type="button"
+                disabled={savingTheme}
+                onClick={() => onThemeChange('botanical')}
+                aria-pressed={selectedTheme === 'botanical'}
+                className={`text-left rounded-2xl border p-4 transition-all flex flex-col gap-3 ${
+                  selectedTheme === 'botanical'
+                    ? 'border-[#164427] bg-[#F6F7F2] ring-2 ring-[#164427]/20'
+                    : 'border-[#DCE7F0] bg-white hover:border-[#8AB096]'
+                }`}
+              >
+                {/* Mini Visual Swatch: Forest Botanical */}
+                <div className="theme-swatch-keep-light w-full rounded-xl bg-[#F6F7F2] border border-[#D4E0D7] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between bg-white border border-[#D4E0D7] rounded-lg px-2.5 py-1.5">
+                    <span className="text-[11px] font-bold text-[#142419] truncate">
+                      {storeName}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-md bg-[#164427] text-[#F6F7F2] text-[10px] font-semibold">
+                      Keranjang (2)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="bg-white border border-[#D4E0D7] rounded-lg p-2 flex items-center justify-between gap-1.5">
+                      <div className="min-w-0">
+                        <div className="h-2 w-12 bg-[#142419]/85 rounded mb-1" />
+                        <div className="h-1.5 w-8 bg-[#5A7262]/55 rounded" />
+                      </div>
+                      <span className="px-1.5 py-0.5 rounded bg-[#164427] text-[#F6F7F2] text-[9px] font-semibold shrink-0">
+                        + Tambah
+                      </span>
+                    </div>
+                    <div className="bg-white border border-[#D4E0D7] rounded-lg p-2 flex items-center justify-between gap-1.5">
+                      <div className="min-w-0">
+                        <div className="h-2 w-10 bg-[#142419]/85 rounded mb-1" />
+                        <div className="h-1.5 w-8 bg-[#5A7262]/55 rounded" />
+                      </div>
+                      <span className="px-1.5 py-0.5 rounded bg-[#164427] text-[#F6F7F2] text-[9px] font-semibold shrink-0">
+                        + Tambah
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <span className="text-sm font-bold text-[#0F172A] block">
+                      Forest Botanical
+                    </span>
+                    <span className="text-xs text-[#475569] block mt-0.5">
+                      Putih gading hangat dengan aksen hijau hutan yang tenang dan natural.
+                    </span>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 whitespace-nowrap ${
+                      selectedTheme === 'botanical'
+                        ? 'bg-[#164427] text-[#F6F7F2]'
+                        : 'bg-[#F4F8FB] text-[#64748B] border border-[#DCE7F0]'
+                    }`}
+                  >
+                    {selectedTheme === 'botanical' ? 'Aktif' : 'Pilih'}
+                  </span>
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Incoming Hold / Online Orders */}
       <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">

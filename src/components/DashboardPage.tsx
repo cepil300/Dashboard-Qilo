@@ -78,6 +78,7 @@ import {
 import { resolveHoldOrderCode, stripOrderCodeFromNote } from '../utils/menuAvailability';
 import { generateFinancialPdfReport } from '../utils/pdfReport';
 import { ConfirmModal } from './ConfirmModal';
+import { ProductPerformanceSummary } from './ProductPerformanceSummary';
 import { SalesChart, type DailySalesPoint } from './SalesChart';
 import { SearchDropdown, type SearchDropdownOption } from './SearchDropdown';
 
@@ -229,6 +230,19 @@ function getShiftCloseTime(s: ShiftKasir): string | number | null {
 }
 
 function isShiftActive(s: ShiftKasir): boolean {
+  if (hasShiftClosedTime(getShiftCloseTimeRaw(s))) {
+    return false;
+  }
+
+  const isClosedFlag = parseOptionalBool(s.is_closed ?? s.closed);
+  if (isClosedFlag === true) return false;
+
+  const isOpenFlag = parseOptionalBool(s.is_open);
+  if (isOpenFlag === false) return false;
+
+  const activeFlag = parseOptionalBool(s.aktif ?? s.is_active);
+  if (activeFlag === false) return false;
+
   const st = (s.status ?? s.status_shift ?? '').trim().toLowerCase();
   if (
     [
@@ -263,17 +277,42 @@ function isShiftActive(s: ShiftKasir): boolean {
     return true;
   }
 
-  const isClosedFlag = parseOptionalBool(s.is_closed ?? s.closed);
   if (isClosedFlag !== null) return !isClosedFlag;
-
-  const isOpenFlag = parseOptionalBool(s.is_open);
   if (isOpenFlag !== null) return isOpenFlag;
+  if (activeFlag !== null) return activeFlag;
 
-  const hasCloseTime = hasShiftClosedTime(getShiftCloseTimeRaw(s));
-  const activeFlag = parseOptionalBool(s.aktif ?? s.is_active);
-  if (activeFlag !== null) return activeFlag && !hasCloseTime;
+  return true;
+}
 
-  return !hasCloseTime;
+function isShiftCashierDisabled(s: ShiftKasir, karyawanList: Karyawan[]): boolean {
+  if (karyawanList.length === 0) return false;
+  const matched = karyawanList.find(
+    (k) =>
+      (s.kasir_id && (k.id === s.kasir_id || k.cloud_id === s.kasir_id)) ||
+      (s.karyawan_id && (k.id === s.karyawan_id || k.cloud_id === s.karyawan_id)) ||
+      (s.kasir_local_id && k.local_id === s.kasir_local_id) ||
+      (s.karyawan_local_id && k.local_id === s.karyawan_local_id)
+  );
+  if (matched) {
+    return (matched.aktif ?? matched.is_active ?? true) === false;
+  }
+  const directName = (
+    s.nama_kasir ??
+    s.kasir ??
+    s.nama_karyawan ??
+    s.cashier_name ??
+    s.kasir_nama ??
+    s.opened_by ??
+    s.nama_petugas ??
+    s.petugas ??
+    s.nama ??
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  if (!directName || directName === 'kasir') return false;
+  const byName = karyawanList.filter((k) => k.nama.trim().toLowerCase() === directName);
+  return byName.length > 0 && byName.every((k) => (k.aktif ?? k.is_active ?? true) === false);
 }
 
 function getShiftCashierName(s: ShiftKasir, karyawanList: Karyawan[] = []): string {
@@ -556,6 +595,8 @@ export function DashboardPage({
 
   // Shift Kasir Detail modal state
   const [selectedShift, setSelectedShift] = useState<ShiftKasir | null>(null);
+  const [closeShiftTarget, setCloseShiftTarget] = useState<ShiftKasir | null>(null);
+  const [closingShift, setClosingShift] = useState(false);
 
   const periodBounds = useMemo(() => {
     const now = new Date();
@@ -1081,14 +1122,47 @@ export function DashboardPage({
   }, [rangeShifts, globalSearch, karyawan]);
 
   // Live Active Shift & Open Bill Monitoring
+  const supersededShiftIds = useMemo(() => {
+    const ids = new Set<string>();
+    const meta = shiftKasir.map((s) => ({
+      shift: s,
+      openMs: getSortableTimeMs(getShiftOpenTime(s)),
+      cashier: getShiftCashierName(s, karyawan).trim().toLowerCase(),
+      device: getShiftDeviceName(s).trim().toLowerCase(),
+    }));
+
+    for (const item of meta) {
+      if (!isShiftActive(item.shift) || !item.openMs) continue;
+      const isSuperseded = meta.some((other) => {
+        if (other.shift.id === item.shift.id || other.openMs <= item.openMs) return false;
+        const sameDevice = Boolean(item.device) && other.device === item.device;
+        const sameCashierSameOrUnknownDevice =
+          item.cashier !== '' &&
+          item.cashier !== 'kasir' &&
+          other.cashier === item.cashier &&
+          (!item.device || !other.device || item.device === other.device);
+        return sameDevice || sameCashierSameOrUnknownDevice;
+      });
+      if (isSuperseded) {
+        ids.add(item.shift.id);
+      }
+    }
+    return ids;
+  }, [shiftKasir, karyawan]);
+
   const activeShifts = useMemo(() => {
     return shiftKasir
-      .filter(isShiftActive)
+      .filter(
+        (s) =>
+          isShiftActive(s) &&
+          !isShiftCashierDisabled(s, karyawan) &&
+          !supersededShiftIds.has(s.id)
+      )
       .sort(
         (a, b) =>
           getSortableTimeMs(getShiftOpenTime(b)) - getSortableTimeMs(getShiftOpenTime(a))
       );
-  }, [shiftKasir]);
+  }, [shiftKasir, karyawan, supersededShiftIds]);
 
   const coWorkingCashiers = useMemo(() => {
     if (activeShifts.length === 0) return [];
@@ -1096,10 +1170,24 @@ export function DashboardPage({
       .map((s) => getSortableTimeMs(getShiftOpenTime(s)))
       .filter((ms) => ms > 0);
     if (openTimes.length === 0) return [];
-    const earliestOpenMs = Math.min(...openTimes);
+    const earliestOpenMs = Math.max(
+      Math.min(...openTimes),
+      Date.now() - 24 * 60 * 60 * 1000
+    );
     const activeShiftNames = new Set(
       activeShifts.map((s) => getShiftCashierName(s, karyawan).trim().toLowerCase())
     );
+    const disabledEmployeeNames = new Set<string>();
+    const activeEmployeeNames = new Set<string>();
+    for (const k of karyawan) {
+      const kName = k.nama.trim().toLowerCase();
+      if (!kName) continue;
+      if ((k.aktif ?? k.is_active ?? true) === false) {
+        disabledEmployeeNames.add(kName);
+      } else {
+        activeEmployeeNames.add(kName);
+      }
+    }
 
     const closedShiftIds = new Set<string>();
     const closedShiftsByCashier = new Map<string, Array<{ openMs: number; closeMs: number }>>();
@@ -1130,13 +1218,15 @@ export function DashboardPage({
       if (!cashier) continue;
       const lowered = cashier.toLowerCase();
       if (lowered === 'owner (backoffice)' || activeShiftNames.has(lowered)) continue;
+      if (disabledEmployeeNames.has(lowered) && !activeEmployeeNames.has(lowered)) continue;
 
       const closedWindows = closedShiftsByCashier.get(lowered);
       if (
         closedWindows?.some(
           (w) =>
-            (w.openMs === 0 || txMs >= w.openMs - 60_000) &&
-            (w.closeMs === 0 || txMs <= w.closeMs + 60_000)
+            (w.closeMs > 0 && txMs <= w.closeMs + 60_000) ||
+            ((w.openMs === 0 || txMs >= w.openMs - 60_000) &&
+              (w.closeMs === 0 || txMs <= w.closeMs + 60_000))
         )
       ) {
         continue;
@@ -1683,6 +1773,63 @@ export function DashboardPage({
     }
   };
 
+  const handleConfirmCloseShift = async () => {
+    if (!closeShiftTarget || !userId) return;
+    setClosingShift(true);
+    try {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const summary = computeShiftCashSummary(closeShiftTarget, pengeluaranKas, karyawan);
+      const rawOpen = getShiftOpenTime(closeShiftTarget);
+      const prefersNumericTime =
+        typeof rawOpen === 'number' ||
+        (typeof rawOpen === 'string' && /^\d{10,16}$/.test(rawOpen.trim()));
+
+      const basePayload = {
+        status: 'CLOSED',
+        status_shift: 'CLOSED',
+        is_closed: true,
+        closed: true,
+        is_open: false,
+        aktif: false,
+        is_active: false,
+        kas_akhir_sistem: summary.kasAkhirSistem,
+        kas_akhir_aktual: summary.kasAkhirAktual ?? summary.kasAkhirSistem,
+        selisih_kas: summary.selisihKas ?? 0,
+        updated_at: nowIso,
+      };
+
+      try {
+        await updateRecordExact('shift_kasir', closeShiftTarget, userId, {
+          ...basePayload,
+          waktu_tutup: prefersNumericTime ? nowMs : nowIso,
+        });
+      } catch (innerErr: unknown) {
+        const msg = getErrorMessage(innerErr, '').toLowerCase();
+        if (msg.includes('invalid input syntax') || msg.includes('22p02')) {
+          await updateRecordExact('shift_kasir', closeShiftTarget, userId, {
+            ...basePayload,
+            waktu_tutup: prefersNumericTime ? nowIso : nowMs,
+          });
+        } else {
+          throw innerErr;
+        }
+      }
+
+      if (onRefresh) await onRefresh();
+      onNotify(
+        'success',
+        `Shift kasir "${getShiftCashierName(closeShiftTarget, karyawan)}" berhasil ditutup dan ditandai selesai.`
+      );
+      setCloseShiftTarget(null);
+      setSelectedShift(null);
+    } catch (err: unknown) {
+      onNotify('error', getErrorMessage(err, 'Gagal menutup shift kasir.'));
+    } finally {
+      setClosingShift(false);
+    }
+  };
+
   const activeHoldOrder = useMemo(() => {
     if (!selectedHoldOrder) return null;
     return holdOrders.find((h) => h.id === selectedHoldOrder.id) ?? selectedHoldOrder;
@@ -1944,46 +2091,36 @@ export function DashboardPage({
       </div>
 
       {/* Page Header & Action Controls */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-[#0F172A] tracking-tight">
+      <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-xl sm:text-2xl font-bold text-[#0F172A] tracking-tight">
             Dashboard &amp; Laporan Keuangan
           </h1>
-          <p className="text-sm text-[#475569] mt-1">
+          <p className="text-xs sm:text-sm text-[#475569] mt-0.5">
             Ringkasan omzet, HPP, laba kotor, pengeluaran kas, performa menu, shift kasir, dan transaksi.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto no-print">
+        <div className="flex flex-wrap items-start gap-1.5 self-start lg:self-auto shrink-0 no-print">
           {(onManualRefresh || onRefresh) && (
             <button
               type="button"
               onClick={() => (onManualRefresh ? onManualRefresh() : onRefresh?.())}
               disabled={syncing || loading}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+              title="Refresh data"
+              aria-label="Refresh data"
+              className="w-8 h-8 inline-flex items-center justify-center text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-lg transition-colors shrink-0 disabled:opacity-60"
             >
-              <RefreshCw className={`w-4 h-4 text-[#00A2E8] ${syncing ? 'animate-spin' : ''}`} />
-              Refresh
-            </button>
-          )}
-
-          {userId && (
-            <button
-              type="button"
-              onClick={openAddExpenseModal}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0"
-            >
-              <PlusCircle className="w-4 h-4 text-[#00A2E8]" />
-              Catat Pengeluaran
+              <RefreshCw className={`w-3.5 h-3.5 text-[#00A2E8] ${syncing ? 'animate-spin' : ''}`} />
             </button>
           )}
 
           <button
             type="button"
             onClick={handleHeaderExportCsv}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            <Download className="w-4 h-4 text-[#00A2E8]" />
+            <Download className="w-3.5 h-3.5 text-[#00A2E8]" />
             Ekspor CSV
           </button>
 
@@ -1991,24 +2128,37 @@ export function DashboardPage({
             type="button"
             onClick={handleExportPdf}
             disabled={exportingPdf || loading}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0F172A] bg-white hover:bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0F172A] bg-white hover:bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
           >
             {exportingPdf ? (
-              <Loader2 className="w-4 h-4 animate-spin text-[#00A2E8]" />
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00A2E8]" />
             ) : (
-              <FileText className="w-4 h-4 text-[#00A2E8]" />
+              <FileText className="w-3.5 h-3.5 text-[#00A2E8]" />
             )}
             Ekspor PDF
           </button>
 
-          <button
-            type="button"
-            onClick={handlePrintReport}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors whitespace-nowrap shrink-0"
-          >
-            <Printer className="w-4 h-4" />
-            Cetak Laporan
-          </button>
+          <div className="flex flex-col gap-1.5 items-stretch shrink-0">
+            <button
+              type="button"
+              onClick={handlePrintReport}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Cetak Laporan
+            </button>
+
+            {userId && (
+              <button
+                type="button"
+                onClick={openAddExpenseModal}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <PlusCircle className="w-3.5 h-3.5 text-white" />
+                Catat Pengeluaran
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -2829,6 +2979,17 @@ export function DashboardPage({
                 </div>
               </div>
             </div>
+
+            <div className="pt-5 border-t border-[#E6EEF5]">
+              <ProductPerformanceSummary
+                transaksi={filteredTransaksi}
+                menus={menus}
+                resepMenu={resepMenu}
+                bahanBaku={bahanBaku}
+                periodLabel={periodBounds.label}
+                loading={loading}
+              />
+            </div>
           </div>
         )}
 
@@ -2904,6 +3065,15 @@ export function DashboardPage({
                 </button>
               </div>
             </div>
+
+            <ProductPerformanceSummary
+              transaksi={filteredTransaksi}
+              menus={menus}
+              resepMenu={resepMenu}
+              bahanBaku={bahanBaku}
+              periodLabel={periodBounds.label}
+              loading={loading}
+            />
 
             {/* Category Summary */}
             <div className="bg-[#F4F8FB] border border-[#DCE7F0] rounded-2xl p-4 sm:p-5 space-y-3">
@@ -4837,7 +5007,18 @@ export function DashboardPage({
               )}
             </div>
 
-            <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex justify-end">
+            <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-between gap-3">
+              {activeShiftCashSummary.active && userId ? (
+                <button
+                  type="button"
+                  onClick={() => setCloseShiftTarget(activeShiftDetail)}
+                  className="px-4 py-2 text-sm font-semibold text-white bg-red-600 hover:bg-red-700 rounded-xl transition-colors"
+                >
+                  Tutup Shift
+                </button>
+              ) : (
+                <span />
+              )}
               <button
                 type="button"
                 onClick={() => setSelectedShift(null)}
@@ -4890,6 +5071,19 @@ export function DashboardPage({
         loading={deletingHold}
         onConfirm={handleConfirmDeleteHold}
         onCancel={() => setDeleteHoldTarget(null)}
+      />
+
+      {/* Force Close Stuck Active Shift Confirmation */}
+      <ConfirmModal
+        open={Boolean(closeShiftTarget)}
+        title="Tutup Shift Kasir Ini?"
+        description={`Shift atas nama "${
+          closeShiftTarget ? getShiftCashierName(closeShiftTarget, karyawan) : 'Kasir'
+        }" akan ditandai selesai sekarang di cloud sehingga tidak lagi berstatus AKTIF.`}
+        confirmLabel="Ya, Tutup Shift"
+        loading={closingShift}
+        onConfirm={handleConfirmCloseShift}
+        onCancel={() => setCloseShiftTarget(null)}
       />
     </div>
   );

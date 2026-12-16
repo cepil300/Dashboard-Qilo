@@ -5,10 +5,12 @@ import {
   Coffee,
   Loader2,
   LogOut,
+  Moon,
   Package,
   QrCode,
   RefreshCw,
   Settings,
+  Sun,
   User,
   UtensilsCrossed,
 } from 'lucide-react';
@@ -20,8 +22,11 @@ import {
   normalizeBahanBakuFields,
   normalizeBahanKategori,
   normalizeBahanSatuan,
+  normalizeOnlineMenuTheme,
   readBahanMinStockOverride,
+  readOnlineMenuTheme,
   supabase,
+  writeOnlineMenuTheme,
   type AddOn,
   type BahanBaku,
   type HoldOrder,
@@ -30,6 +35,7 @@ import {
   type LogStok,
   type MenuAddOnCrossRef,
   type MenuItem,
+  type OnlineMenuTheme,
   type PengeluaranKas,
   type Profile,
   type ResepAddOn,
@@ -68,6 +74,7 @@ interface PublicOnlineMenuRoute {
   storeId: string;
   table: string;
   snapshot: string;
+  theme?: OnlineMenuTheme;
 }
 
 function resolvePublicOnlineMenuRoute(): PublicOnlineMenuRoute | null {
@@ -75,6 +82,7 @@ function resolvePublicOnlineMenuRoute(): PublicOnlineMenuRoute | null {
   const searchParams = new URLSearchParams(window.location.search);
   const queryStoreId = (searchParams.get('menu') || searchParams.get('toko') || '').trim();
   const tableParam = (searchParams.get('meja') || searchParams.get('table') || '').trim();
+  const rawQueryTheme = (searchParams.get('tema') || searchParams.get('theme') || '').trim();
   const hash = window.location.hash || '';
   const hashSnapMatch = hash.match(/[#&]c=([^&]+)/i);
   const snapshotParam = (
@@ -83,18 +91,34 @@ function resolvePublicOnlineMenuRoute(): PublicOnlineMenuRoute | null {
   ).trim();
 
   if (queryStoreId || snapshotParam) {
-    return { storeId: queryStoreId, table: tableParam, snapshot: snapshotParam };
+    return {
+      storeId: queryStoreId,
+      table: tableParam,
+      snapshot: snapshotParam,
+      ...(rawQueryTheme ? { theme: normalizeOnlineMenuTheme(rawQueryTheme) } : {}),
+    };
   }
 
   const hashMatch = hash.match(/^#\/menu\/([^/?#]+)/i);
   if (hashMatch && hashMatch[1]) {
     const hashQueryIdx = hash.indexOf('?');
     let hashTable = tableParam;
-    if (!hashTable && hashQueryIdx >= 0) {
+    let hashTheme = rawQueryTheme;
+    if (hashQueryIdx >= 0) {
       const hashParams = new URLSearchParams(hash.slice(hashQueryIdx + 1));
-      hashTable = (hashParams.get('meja') || hashParams.get('table') || '').trim();
+      if (!hashTable) {
+        hashTable = (hashParams.get('meja') || hashParams.get('table') || '').trim();
+      }
+      if (!hashTheme) {
+        hashTheme = (hashParams.get('tema') || hashParams.get('theme') || '').trim();
+      }
     }
-    return { storeId: decodeURIComponent(hashMatch[1]), table: hashTable, snapshot: snapshotParam };
+    return {
+      storeId: decodeURIComponent(hashMatch[1]),
+      table: hashTable,
+      snapshot: snapshotParam,
+      ...(hashTheme ? { theme: normalizeOnlineMenuTheme(hashTheme) } : {}),
+    };
   }
 
   return null;
@@ -386,6 +410,14 @@ export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [sidebarHovered, setSidebarHovered] = useState(false);
+  const [dashboardDark, setDashboardDark] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('qilo_dashboard_dark_mode') === 'true';
+    } catch {
+      return false;
+    }
+  });
 
   const [profile, setProfile] = useState<Profile | null>(null);
   const [menus, setMenus] = useState<MenuItem[]>([]);
@@ -406,6 +438,8 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [dataError, setDataError] = useState<string | null>(null);
+  const [onlineMenuTheme, setOnlineMenuTheme] = useState<OnlineMenuTheme>('clean');
+  const [savingOnlineMenuTheme, setSavingOnlineMenuTheme] = useState(false);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -420,6 +454,35 @@ export default function App() {
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  const toggleDashboardDark = useCallback(() => {
+    setDashboardDark((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem('qilo_dashboard_dark_mode', String(next));
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const isDashboardShellVisible = Boolean(
+    session && !publicMenuRoute && previewTableParam === null
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.classList.toggle(
+      'dashboard-dark',
+      isDashboardShellVisible && dashboardDark
+    );
+    return () => {
+      document.documentElement.classList.remove('dashboard-dark');
+    };
+  }, [isDashboardShellVisible, dashboardDark]);
 
   useEffect(() => {
     const handleLocationChange = () => {
@@ -589,6 +652,13 @@ export default function App() {
         }
 
         setProfile(resolvedProfile);
+        if (resolvedProfile?.online_menu_theme) {
+          const cloudTheme = normalizeOnlineMenuTheme(resolvedProfile.online_menu_theme);
+          setOnlineMenuTheme(cloudTheme);
+          writeOnlineMenuTheme(userId, cloudTheme);
+        } else {
+          setOnlineMenuTheme(readOnlineMenuTheme(userId));
+        }
         setMenus(
           ((menusRes.data as MenuItem[]) ?? [])
             .map((m) => normalizeMenuItem(m, loadedKategori))
@@ -682,6 +752,41 @@ export default function App() {
 
   const storeName = profile?.nama_toko?.trim() || 'Kedai Qilo POS';
 
+  const handleOnlineMenuThemeChange = useCallback(
+    async (nextTheme: OnlineMenuTheme) => {
+      if (!userId || nextTheme === onlineMenuTheme) return;
+      setOnlineMenuTheme(nextTheme);
+      writeOnlineMenuTheme(userId, nextTheme);
+      setProfile((prev) => (prev ? { ...prev, online_menu_theme: nextTheme } : prev));
+      setSavingOnlineMenuTheme(true);
+      try {
+        await adaptiveMutate(
+          'update',
+          'profiles',
+          {
+            online_menu_theme: nextTheme,
+            updated_at: new Date().toISOString(),
+          },
+          { eq: { id: userId } }
+        );
+      } catch {
+        // Tetap aman meski kolom online_menu_theme belum ada di database;
+        // tema tersimpan di localStorage, parameter ?tema=, dan snapshot QR.
+      } finally {
+        setSavingOnlineMenuTheme(false);
+      }
+      notify(
+        'success',
+        nextTheme === 'neobrutalism'
+          ? 'Tema Menu Online diubah ke Neobrutalism.'
+          : nextTheme === 'botanical'
+            ? 'Tema Menu Online diubah ke Forest Botanical.'
+            : 'Tema Menu Online diubah ke Clean Modern.'
+      );
+    },
+    [userId, onlineMenuTheme, notify]
+  );
+
   // Public customer-facing Online Menu route (?menu=<storeId> or #/menu/<storeId>)
   if (publicMenuRoute) {
     return (
@@ -689,6 +794,7 @@ export default function App() {
         storeId={publicMenuRoute.storeId}
         initialTable={publicMenuRoute.table}
         snapshotParam={publicMenuRoute.snapshot}
+        theme={publicMenuRoute.theme}
       />
     );
   }
@@ -722,11 +828,14 @@ export default function App() {
         <OnlineMenuView
           storeId={userId}
           initialTable={previewTableParam}
+          theme={onlineMenuTheme}
           isPreview
           onExitPreview={() => setPreviewTableParam(null)}
           onOrderCreated={() => fetchAllData(true, false)}
           initialData={{
-            profile,
+            profile: profile
+              ? { ...profile, online_menu_theme: onlineMenuTheme }
+              : null,
             kategoriList,
             menus,
             addOns,
@@ -833,22 +942,13 @@ export default function App() {
           {sidebarHovered ? (
             <div className="px-3 py-2.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5]">
               <span className="text-[11px] text-[#64748B] block">Akun Terhubung</span>
-              {profile?.nama_pemilik?.trim() && (
-                <span className="text-xs font-bold text-[#0F172A] block truncate mt-0.5">
-                  {profile.nama_pemilik.trim()}
-                </span>
-              )}
-              <span className="text-xs font-semibold text-[#475569] block truncate mt-0.5">
-                {userEmail}
+              <span className="text-xs font-bold text-[#0F172A] block truncate mt-0.5">
+                {profile?.nama_pemilik?.trim() || storeName}
               </span>
             </div>
           ) : (
             <div
-              title={
-                profile?.nama_pemilik?.trim()
-                  ? `${profile.nama_pemilik.trim()} (${userEmail})`
-                  : userEmail
-              }
+              title={profile?.nama_pemilik?.trim() || storeName}
               className="w-10 h-10 mx-auto rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] flex items-center justify-center text-[#0077AD]"
             >
               <User className="w-4 h-4" />
@@ -875,11 +975,21 @@ export default function App() {
         <div className="min-w-0">
           <span className="text-sm font-bold text-[#0F172A] block truncate">{storeName}</span>
           <span className="text-[11px] text-[#64748B] block truncate">
-            {profile?.nama_pemilik?.trim() ? `${profile.nama_pemilik.trim()} · ${userEmail}` : userEmail}
+            {profile?.nama_pemilik?.trim() || 'Akun Terhubung'}
           </span>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={toggleDashboardDark}
+            aria-label={dashboardDark ? 'Aktifkan mode terang' : 'Aktifkan mode gelap'}
+            aria-pressed={dashboardDark}
+            title={dashboardDark ? 'Mode Terang' : 'Mode Gelap'}
+            className="w-8 h-8 inline-flex items-center justify-center text-[#475569] bg-[#F4F8FB] border border-[#DCE7F0] rounded-lg"
+          >
+            {dashboardDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+          </button>
           <button
             type="button"
             onClick={() => fetchAllData(true, true)}
@@ -917,6 +1027,16 @@ export default function App() {
                 Terakhir tarik cloud: {formatDateTime(lastSyncedAt)}
               </span>
             )}
+            <button
+              type="button"
+              onClick={toggleDashboardDark}
+              aria-label={dashboardDark ? 'Aktifkan mode terang' : 'Aktifkan mode gelap'}
+              aria-pressed={dashboardDark}
+              title={dashboardDark ? 'Mode Terang' : 'Mode Gelap'}
+              className="w-8 h-8 inline-flex items-center justify-center text-[#475569] hover:text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-lg transition-colors shrink-0"
+            >
+              {dashboardDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+            </button>
             <button
               type="button"
               onClick={() => fetchAllData(true, true)}
@@ -998,7 +1118,10 @@ export default function App() {
               addOns={addOns}
               menuAddOns={menuAddOns}
               holdOrders={holdOrders}
+              selectedTheme={onlineMenuTheme}
+              savingTheme={savingOnlineMenuTheme}
               syncing={syncing}
+              onThemeChange={handleOnlineMenuThemeChange}
               onRefresh={() => fetchAllData(true, false)}
               onOpenPreview={(tableParam) => setPreviewTableParam(tableParam)}
               onNotify={notify}

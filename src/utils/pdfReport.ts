@@ -702,7 +702,7 @@ export function generateFinancialPdfReport(params: GenerateFinancialPdfParams): 
     });
   }
 
-  // --- HALAMAN BARU: REKAP BULANAN & TOTAL AKHIR BERSIH ---
+  // --- HALAMAN BARU: REKAP BULANAN & TOTAL AKHIR KOTOR ---
   doc.addPage();
 
   const targetYear = params.monthlyYear;
@@ -873,14 +873,14 @@ export function generateFinancialPdfReport(params: GenerateFinancialPdfParams): 
     },
   });
 
-  // --- TOTAL AKHIR BERSIH ---
+  // --- TOTAL AKHIR KOTOR ---
   let finalY = getAutoTableFinalY(doc, monthlyY) + 7;
   finalY = ensureSpace(finalY, 34);
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
   doc.setTextColor(15, 23, 42);
-  doc.text('TOTAL AKHIR BERSIH', marginX, finalY);
+  doc.text('TOTAL AKHIR KOTOR', marginX, finalY);
   finalY += 2.8;
 
   const akhirCash = monthSumTunai - monthSumCashOut;

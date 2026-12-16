@@ -129,6 +129,44 @@ export function generateQueueCode(): string {
   return `QL-${suffix}`;
 }
 
+export type OnlineMenuTheme = 'clean' | 'neobrutalism' | 'botanical';
+
+export function normalizeOnlineMenuTheme(raw: unknown): OnlineMenuTheme {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (val === 'neobrutalism' || val === 'neobrutalist' || val === 'neo' || val === 'n') {
+    return 'neobrutalism';
+  }
+  if (
+    val === 'botanical' ||
+    val === 'forest' ||
+    val === 'forest-botanical' ||
+    val === 'forest_botanical' ||
+    val === 'dirawa' ||
+    val === 'b'
+  ) {
+    return 'botanical';
+  }
+  return 'clean';
+}
+
+export function readOnlineMenuTheme(userId: string): OnlineMenuTheme {
+  if (typeof window === 'undefined' || !userId) return 'clean';
+  try {
+    return normalizeOnlineMenuTheme(window.localStorage.getItem(`qilo_online_menu_theme:${userId}`));
+  } catch {
+    return 'clean';
+  }
+}
+
+export function writeOnlineMenuTheme(userId: string, theme: OnlineMenuTheme): void {
+  if (typeof window === 'undefined' || !userId) return;
+  try {
+    window.localStorage.setItem(`qilo_online_menu_theme:${userId}`, theme);
+  } catch {
+    // Abaikan jika localStorage tidak tersedia
+  }
+}
+
 export interface Profile {
   id: string;
   store_id?: string | null;
@@ -178,6 +216,7 @@ export interface Profile {
   online_meja_wajib?: boolean | null;
   online_catatan_aturan?: string | null;
   online_catatan_placeholder?: string | null;
+  online_menu_theme?: OnlineMenuTheme | null;
   owner_pin: string | null;
   pin_owner?: string | null;
   pertanyaan_keamanan?: string | null;

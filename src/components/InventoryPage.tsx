@@ -2309,17 +2309,17 @@ export function InventoryPage({
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-[#0F172A] tracking-tight">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-xl sm:text-2xl font-bold text-[#0F172A] tracking-tight">
             Stok &amp; Bahan Baku
           </h1>
-          <p className="text-sm text-[#475569] mt-1">
+          <p className="text-xs sm:text-sm text-[#475569] mt-0.5">
             Pusat restock kulakan (WAC), stock opname fisik, aset inventori, dan riwayat mutasi stok yang tersinkron ke kasir Android.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+        <div className="flex flex-wrap items-center gap-1.5 self-start lg:self-auto shrink-0">
           <button
             type="button"
             onClick={() => {
@@ -2333,12 +2333,13 @@ export function InventoryPage({
               }
             }}
             disabled={syncing || loading || loadingLogs}
-            className="inline-flex items-center gap-2 px-3 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap disabled:opacity-60"
+            title="Refresh data"
+            aria-label="Refresh data"
+            className="w-8 h-8 inline-flex items-center justify-center bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] rounded-lg transition-colors shrink-0 disabled:opacity-60"
           >
             <RefreshCw
-              className={`w-4 h-4 text-[#00A2E8] ${syncing || loadingLogs ? 'animate-spin' : ''}`}
+              className={`w-3.5 h-3.5 text-[#00A2E8] ${syncing || loadingLogs ? 'animate-spin' : ''}`}
             />
-            Refresh
           </button>
 
           <button
@@ -2350,9 +2351,9 @@ export function InventoryPage({
                   : handleExportLogStokCsv
                 : handleExportStockCsv
             }
-            className="inline-flex items-center gap-2 px-3 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            <Download className="w-4 h-4 text-[#00A2E8]" />
+            <Download className="w-3.5 h-3.5 text-[#00A2E8]" />
             {activeSubTab === 'mutasi'
               ? logActivityFilter === 'WASTE'
                 ? 'Ekspor Waste CSV'
@@ -2362,50 +2363,41 @@ export function InventoryPage({
 
           <button
             type="button"
-            onClick={() => openOpnameModal()}
-            className="inline-flex items-center gap-2 px-3 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
-          >
-            <ClipboardCheck className="w-4 h-4 text-indigo-600" />
-            Stock Opname
-          </button>
-
-          <button
-            type="button"
             onClick={() => setActiveSubTab('opname_massal')}
-            className={`inline-flex items-center gap-2 px-3 py-2.5 border text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 border text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
               activeSubTab === 'opname_massal'
                 ? 'bg-indigo-600 border-indigo-600 text-white'
                 : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-200'
             }`}
           >
-            <ListChecks className="w-4 h-4" />
+            <ListChecks className="w-3.5 h-3.5" />
             Opname Massal
           </button>
 
           <button
             type="button"
             onClick={() => openRestockModal()}
-            className="inline-flex items-center gap-2 px-3 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            <ArrowUpCircle className="w-4 h-4" />
+            <ArrowUpCircle className="w-3.5 h-3.5" />
             Restock Bahan
           </button>
 
           <button
             type="button"
             onClick={() => openWasteModal()}
-            className="inline-flex items-center gap-2 px-3 py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            <AlertTriangle className="w-4 h-4 text-amber-600" />
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
             Waste
           </button>
 
           <button
             type="button"
             onClick={openAddModal}
-            className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-3.5 h-3.5" />
             Tambah Bahan
           </button>
         </div>

@@ -1,11 +1,13 @@
 import {
   getExplicitOrderNumber,
   isMenuAvailable,
+  normalizeOnlineMenuTheme,
   type AddOn,
   type BahanBaku,
   type Kategori,
   type MenuAddOnCrossRef,
   type MenuItem,
+  type OnlineMenuTheme,
   type OrderNumberFields,
   type Profile,
   type ResepMenu,
@@ -545,6 +547,7 @@ interface CompactCatalogPayload {
   p?: string;
   pj?: number;
   sv?: number;
+  t?: 'c' | 'n' | 'b';
   c: string[];
   ao: Array<[string, number]>;
   m: Array<[string, number, number, number, number[]?]>;
@@ -578,6 +581,7 @@ function base64UrlToBytes(str: string): Uint8Array {
 
 export async function encodeCatalogSnapshot(input: {
   profile: Profile | null;
+  theme?: OnlineMenuTheme;
   kategoriList: Kategori[];
   menus: MenuItem[];
   addOns: AddOn[];
@@ -631,6 +635,10 @@ export async function encodeCatalogSnapshot(input: {
     return tuple;
   });
 
+  const resolvedTheme = normalizeOnlineMenuTheme(
+    input.theme ?? input.profile?.online_menu_theme
+  );
+
   const payload: CompactCatalogPayload = {
     v: 2,
     s: input.profile?.nama_toko?.trim() || 'Kedai Qilo',
@@ -643,6 +651,11 @@ export async function encodeCatalogSnapshot(input: {
     ...(input.profile?.service_aktif
       ? { sv: Math.max(0, Number(input.profile.service_persen ?? 0)) }
       : {}),
+    ...(resolvedTheme === 'neobrutalism'
+      ? { t: 'n' as const }
+      : resolvedTheme === 'botanical'
+        ? { t: 'b' as const }
+        : {}),
     c: catList,
     ao: aoTuples,
     m: menuTuples,
@@ -701,6 +714,7 @@ export async function decodeCatalogSnapshot(
       pajak_persen: typeof parsed.pj === 'number' ? parsed.pj : 0,
       service_aktif: typeof parsed.sv === 'number' && parsed.sv > 0,
       service_persen: typeof parsed.sv === 'number' ? parsed.sv : 0,
+      online_menu_theme: parsed.t ? normalizeOnlineMenuTheme(parsed.t) : null,
       owner_pin: null,
       updated_at: null,
     };
