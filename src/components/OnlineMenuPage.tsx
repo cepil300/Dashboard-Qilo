@@ -255,7 +255,7 @@ export function OnlineMenuPage({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-[#0F172A] tracking-tight">
-            Online Menu Pelanggan
+            Menu Digital Pelanggan
           </h1>
           <p className="text-sm text-[#475569] mt-1">
             Bagikan tautan atau QR Code meja agar pelanggan dapat melihat menu, mengirim pesanan ke kasir, dan membayar di kasir.

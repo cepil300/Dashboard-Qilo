@@ -12,6 +12,8 @@ import {
 } from '../lib/supabase';
 import { getSortableTimeMs } from './format';
 
+export { isMenuAvailable };
+
 export const ONLINE_BUFFER_STOCK = 5;
 
 const QUEUE_CODE_REGEX = /(#ORD-\d+\b|\bORD-\d+\b|\bQL-[A-Z0-9]{4}\b|\bWEB-\d{5}\b)/i;

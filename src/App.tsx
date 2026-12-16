@@ -54,12 +54,12 @@ import { OnlineMenuPage } from './components/OnlineMenuPage';
 import { OnlineMenuView } from './components/OnlineMenuView';
 import { ToastContainer, type ToastItem, type ToastType } from './components/Toast';
 
-type NavTab = 'dashboard' | 'menus' | 'online-menu' | 'inventory' | 'settings';
+type NavTab = 'dashboard' | 'online-menu' | 'menus' | 'inventory' | 'settings';
 
 const NAV_ITEMS: { id: NavTab; label: string; shortLabel: string; icon: typeof BarChart3 }[] = [
   { id: 'dashboard', label: 'Dashboard & Laporan', shortLabel: 'Laporan', icon: BarChart3 },
+  { id: 'online-menu', label: 'Menu Digital', shortLabel: 'Digital', icon: QrCode },
   { id: 'menus', label: 'Manajemen Menu', shortLabel: 'Menu', icon: UtensilsCrossed },
-  { id: 'online-menu', label: 'Online Menu', shortLabel: 'Katalog', icon: QrCode },
   { id: 'inventory', label: 'Stok & Bahan Baku', shortLabel: 'Stok', icon: Package },
   { id: 'settings', label: 'Pengaturan Toko', shortLabel: 'Toko', icon: Settings },
 ];
@@ -152,7 +152,8 @@ const normalizeMenuItem = (m: MenuItem, cats: Kategori[]): MenuItem => {
     is_produk_jadi: m.is_produk_jadi ?? m.pakai_resep === false,
     has_add_on: m.has_add_on ?? undefined,
     is_available: resolvedAvailable,
-    aktif: m.aktif ?? resolvedAvailable,
+    is_active: resolvedAvailable,
+    aktif: resolvedAvailable,
   };
 };
 

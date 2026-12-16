@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   Banknote,
@@ -23,6 +23,7 @@ import {
   generateQueueCode,
   getErrorMessage,
   isMenuAvailable,
+  subscribeOnlineMenuRealtime,
   supabase,
   type AddOn,
   type BahanBaku,
@@ -108,8 +109,119 @@ function normalizePublicMenu(m: MenuItem, cats: Kategori[]): MenuItem {
         ? m.is_produk_jadi
         : m.pakai_resep === false,
     is_available: resolvedAvailable,
-    aktif: m.aktif ?? resolvedAvailable,
+    is_active: resolvedAvailable,
+    aktif: resolvedAvailable,
   };
+}
+
+const REALTIME_REFRESH_DEBOUNCE_MS = 400;
+
+function reconcileCartWithCatalog(
+  currentCart: CartItem[],
+  latestMenus: MenuItem[],
+  latestAddOns: AddOn[],
+  latestResep: ResepMenu[],
+  latestBahan: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[]
+): {
+  nextCart: CartItem[];
+  changed: boolean;
+  unavailableNames: string[];
+  outOfStockNames: string[];
+  adjustedNames: string[];
+} {
+  const nextCart: CartItem[] = [];
+  let changed = false;
+  const unavailableNames: string[] = [];
+  const outOfStockNames: string[] = [];
+  const adjustedNames: string[] = [];
+  const seenUnavailable = new Set<string>();
+  const seenOutOfStock = new Set<string>();
+  const seenAdjusted = new Set<string>();
+
+  for (const item of currentCart) {
+    const freshMenu = latestMenus.find((m) => m.id === item.menu.id);
+    if (!freshMenu || !isMenuAvailable(freshMenu)) {
+      changed = true;
+      if (!seenUnavailable.has(item.menu.nama)) {
+        seenUnavailable.add(item.menu.nama);
+        unavailableNames.push(item.menu.nama);
+      }
+      continue;
+    }
+
+    const avail = computeMenuAvailability(freshMenu, latestResep, latestBahan);
+    if (!avail.isAvailableOnline || avail.maxOnlineQty <= 0) {
+      changed = true;
+      if (!seenOutOfStock.has(freshMenu.nama)) {
+        seenOutOfStock.add(freshMenu.nama);
+        outOfStockNames.push(freshMenu.nama);
+      }
+      continue;
+    }
+
+    let nextQty = item.qty;
+    if (avail.hasStockLimit) {
+      const allowedForItem = getRemainingOnlineQuotaForMenu(
+        freshMenu,
+        nextCart,
+        latestResep,
+        latestBahan
+      );
+      if (allowedForItem <= 0) {
+        changed = true;
+        if (!seenOutOfStock.has(freshMenu.nama)) {
+          seenOutOfStock.add(freshMenu.nama);
+          outOfStockNames.push(freshMenu.nama);
+        }
+        continue;
+      }
+      if (nextQty > allowedForItem) {
+        nextQty = allowedForItem;
+        changed = true;
+        if (!seenAdjusted.has(freshMenu.nama)) {
+          seenAdjusted.add(freshMenu.nama);
+          adjustedNames.push(freshMenu.nama);
+        }
+      }
+    }
+
+    const nextAddOns: AddOn[] = [];
+    let addOnsChanged = false;
+    for (const oldAo of item.selectedAddOns) {
+      const freshAo = latestAddOns.find((ao) => ao.id === oldAo.id);
+      if (!freshAo || freshAo.aktif === false) {
+        addOnsChanged = true;
+        continue;
+      }
+      const oldPrice = Number(oldAo.harga_tambahan ?? oldAo.harga ?? 0);
+      const newPrice = Number(freshAo.harga_tambahan ?? freshAo.harga ?? 0);
+      if (freshAo.nama !== oldAo.nama || oldPrice !== newPrice) {
+        addOnsChanged = true;
+      }
+      nextAddOns.push(freshAo);
+    }
+
+    const menuChanged =
+      freshMenu.nama !== item.menu.nama ||
+      Number(freshMenu.harga_jual ?? 0) !== Number(item.menu.harga_jual ?? 0) ||
+      Boolean(freshMenu.is_produk_jadi) !== Boolean(item.menu.is_produk_jadi) ||
+      Number(freshMenu.stok_langsung ?? 0) !== Number(item.menu.stok_langsung ?? 0) ||
+      isMenuAvailable(freshMenu) !== isMenuAvailable(item.menu);
+
+    if (nextQty !== item.qty || menuChanged || addOnsChanged) {
+      changed = true;
+      nextCart.push({
+        ...item,
+        menu: freshMenu,
+        qty: nextQty,
+        selectedAddOns: nextAddOns,
+      });
+    } else {
+      nextCart.push(item);
+    }
+  }
+
+  return { nextCart, changed, unavailableNames, outOfStockNames, adjustedNames };
 }
 
 export function OnlineMenuView({
@@ -131,7 +243,9 @@ export function OnlineMenuView({
   const [kategoriList, setKategoriList] = useState<Kategori[]>(
     initialData?.kategoriList ?? []
   );
-  const [menus, setMenus] = useState<MenuItem[]>(initialData?.menus ?? []);
+  const [menus, setMenus] = useState<MenuItem[]>(
+    () => (initialData?.menus ?? []).filter((m) => isMenuAvailable(m))
+  );
   const [addOns, setAddOns] = useState<AddOn[]>(initialData?.addOns ?? []);
   const [menuAddOns, setMenuAddOns] = useState<MenuAddOnCrossRef[]>(
     initialData?.menuAddOns ?? []
@@ -168,12 +282,41 @@ export function OnlineMenuView({
   const [justAddedId, setJustAddedId] = useState<string | null>(null);
   const [stockNotice, setStockNotice] = useState<string | null>(null);
 
+  const isMountedRef = useRef(true);
+  const cartRef = useRef<CartItem[]>(cart);
+  cartRef.current = cart;
+  const detailMenuRef = useRef<MenuItem | null>(detailMenu);
+  detailMenuRef.current = detailMenu;
+  const kategoriListRef = useRef<Kategori[]>(kategoriList);
+  kategoriListRef.current = kategoriList;
+  const stockNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const silentRefreshInFlightRef = useRef(false);
+  const silentRefreshQueuedRef = useRef(false);
+  const loadStoreMenuRef = useRef<(options?: { silent?: boolean }) => Promise<void>>(
+    async () => {}
+  );
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (stockNoticeTimerRef.current) {
+        clearTimeout(stockNoticeTimerRef.current);
+        stockNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const showStockLimitNotice = useCallback(
     (msg = 'Stok tinggal 5 porsi, khusus pesan langsung di kasir ya') => {
+      if (stockNoticeTimerRef.current) {
+        clearTimeout(stockNoticeTimerRef.current);
+      }
       setStockNotice(msg);
-      setTimeout(() => {
+      stockNoticeTimerRef.current = setTimeout(() => {
         setStockNotice((curr) => (curr === msg ? null : curr));
-      }, 2800);
+        stockNoticeTimerRef.current = null;
+      }, 3500);
     },
     []
   );
@@ -186,7 +329,7 @@ export function OnlineMenuView({
     if (!initialData) return;
     setStoreProfile(initialData.profile);
     setKategoriList(initialData.kategoriList);
-    setMenus(initialData.menus);
+    setMenus(initialData.menus.filter((m) => isMenuAvailable(m)));
     setAddOns(initialData.addOns);
     setMenuAddOns(initialData.menuAddOns);
     setResepMenu(initialData.resepMenu);
@@ -196,170 +339,358 @@ export function OnlineMenuView({
     setLoadError(null);
   }, [initialData]);
 
-  const loadStoreMenu = useCallback(async () => {
-    if (!storeId && !snapshotParam) {
-      setLoadError('Tautan toko tidak valid.');
-      setLoading(false);
-      return;
-    }
-
-    setLoading(true);
-    setLoadError(null);
-    setUsingSnapshotFallback(false);
-
-    try {
-      if (storeId) {
-        // 1. Try public SECURITY DEFINER RPC (safe for anonymous customers when enabled)
-        const { data: rpcData, error: rpcErr } = await supabase.rpc(
-          'get_public_online_menu',
-          { p_user_id: storeId }
-        );
-
-        if (!rpcErr && rpcData && typeof rpcData === 'object') {
-          const payload = rpcData as {
-            profile?: Profile | null;
-            kategori?: Kategori[];
-            menus?: MenuItem[];
-            add_ons?: AddOn[];
-            menu_add_ons?: MenuAddOnCrossRef[];
-            resep_menu?: ResepMenu[];
-            bahan_baku?: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[];
-          };
-          const cats = (payload.kategori ?? []).slice().sort(sortKategori);
-          setStoreProfile(payload.profile ?? null);
-          setKategoriList(cats);
-          setMenus(
-            (payload.menus ?? [])
-              .filter((m) => isMenuAvailable(m))
-              .map((m) => normalizePublicMenu(m, cats))
-          );
-          setAddOns((payload.add_ons ?? []).filter((ao) => ao.aktif !== false));
-          setMenuAddOns(payload.menu_add_ons ?? []);
-          setResepMenu(
-            (payload.resep_menu ?? []).map((r) => ({
-              ...r,
-              bahan_local_id: r.bahan_local_id ?? r.bahan_baku_local_id ?? null,
-            }))
-          );
-          setBahanBaku(payload.bahan_baku ?? []);
+  const loadStoreMenu = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      if (!storeId && !snapshotParam) {
+        if (!silent && isMountedRef.current) {
+          setLoadError('Tautan toko tidak valid.');
           setLoading(false);
-          return;
         }
-
-        // 2. Fallback to direct Supabase reads (works when browser has an authenticated session)
-        const [
-          profileRes,
-          katRes,
-          menuRes,
-          addOnRes,
-          crossRefRes,
-          resepRes,
-          bahanRes,
-        ] = await Promise.all([
-          supabase
-            .from('profiles')
-            .select(
-              'id, nama_toko, tagline_toko, alamat_toko, telepon_toko, pajak_aktif, pajak_persen, service_aktif, service_persen'
-            )
-            .eq('id', storeId)
-            .maybeSingle(),
-          supabase.from('kategori').select('*').eq('user_id', storeId),
-          supabase
-            .from('menus')
-            .select('*')
-            .eq('user_id', storeId)
-            .order('nama', { ascending: true }),
-          supabase
-            .from('add_ons')
-            .select('*')
-            .eq('user_id', storeId)
-            .order('nama', { ascending: true }),
-          supabase
-            .from('menu_add_on_cross_ref')
-            .select('*')
-            .eq('user_id', storeId),
-          supabase.from('resep_menu').select('*').eq('user_id', storeId),
-          supabase
-            .from('bahan_baku')
-            .select('id, local_id, stok')
-            .eq('user_id', storeId),
-        ]);
-
-        const loadedCats = ((katRes.data as Kategori[]) ?? []).slice().sort(sortKategori);
-        const loadedMenus = ((menuRes.data as MenuItem[]) ?? [])
-          .filter((m) => isMenuAvailable(m))
-          .map((m) => normalizePublicMenu(m, loadedCats));
-
-        if (profileRes.data || loadedMenus.length > 0) {
-          setStoreProfile((profileRes.data as Profile | null) ?? null);
-          setKategoriList(loadedCats);
-          setMenus(loadedMenus);
-          setAddOns(
-            ((addOnRes.data as AddOn[]) ?? []).filter((ao) => ao.aktif !== false)
-          );
-          setMenuAddOns((crossRefRes.data as MenuAddOnCrossRef[]) ?? []);
-          setResepMenu(
-            ((resepRes.data as ResepMenu[]) ?? []).map((r) => ({
-              ...r,
-              bahan_local_id: r.bahan_local_id ?? r.bahan_baku_local_id ?? null,
-            }))
-          );
-          setBahanBaku(
-            (bahanRes.data as Pick<BahanBaku, 'id' | 'local_id' | 'stok'>[]) ?? []
-          );
-          setLoading(false);
-          return;
-        }
+        return;
       }
 
-      // 3. Fallback to compact embedded snapshot (#c=...) when Private-Only RLS blocks anonymous reads
-      if (snapshotParam) {
-        const decoded = await decodeCatalogSnapshot(snapshotParam, storeId || 'public');
-        if (decoded) {
-          setStoreProfile(decoded.profile);
-          setKategoriList(decoded.kategoriList);
-          setMenus(decoded.menus);
-          setAddOns(decoded.addOns);
-          setMenuAddOns(decoded.menuAddOns);
-          setResepMenu([]);
-          setBahanBaku([]);
-          setUsingSnapshotFallback(true);
-          setLoading(false);
+      if (silent) {
+        if (silentRefreshInFlightRef.current) {
+          silentRefreshQueuedRef.current = true;
           return;
         }
+        silentRefreshInFlightRef.current = true;
+      } else {
+        setLoading(true);
+        setLoadError(null);
+        setUsingSnapshotFallback(false);
       }
 
-      setLoadError(
-        'Menu toko belum dapat diakses publik. Pastikan fungsi get_public_online_menu sudah dijalankan di Supabase atau gunakan tautan katalog lengkap dari Backoffice.'
-      );
-    } catch (err: unknown) {
-      if (snapshotParam) {
-        const decoded = await decodeCatalogSnapshot(snapshotParam, storeId || 'public');
-        if (decoded) {
-          setStoreProfile(decoded.profile);
-          setKategoriList(decoded.kategoriList);
-          setMenus(decoded.menus);
-          setAddOns(decoded.addOns);
-          setMenuAddOns(decoded.menuAddOns);
-          setResepMenu([]);
-          setBahanBaku([]);
-          setUsingSnapshotFallback(true);
-          setLoading(false);
+      try {
+        if (storeId) {
+          // 1. Try public SECURITY DEFINER RPC (safe for anonymous customers when enabled)
+          const { data: rpcData, error: rpcErr } = await supabase.rpc(
+            'get_public_online_menu',
+            { p_user_id: storeId }
+          );
+
+          if (!rpcErr && rpcData && typeof rpcData === 'object') {
+            if (!isMountedRef.current) return;
+            const payload = rpcData as {
+              profile?: Profile | null;
+              kategori?: Kategori[];
+              menus?: MenuItem[];
+              add_ons?: AddOn[];
+              menu_add_ons?: MenuAddOnCrossRef[];
+              resep_menu?: ResepMenu[];
+              bahan_baku?: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[];
+            };
+            const cats = (payload.kategori ?? []).slice().sort(sortKategori);
+            setStoreProfile(payload.profile ?? null);
+            setKategoriList(cats);
+            setMenus(
+              (payload.menus ?? [])
+                .filter((m) => isMenuAvailable(m))
+                .map((m) => normalizePublicMenu(m, cats))
+            );
+            setAddOns((payload.add_ons ?? []).filter((ao) => ao.aktif !== false));
+            setMenuAddOns(payload.menu_add_ons ?? []);
+            setResepMenu(
+              (payload.resep_menu ?? []).map((r) => ({
+                ...r,
+                bahan_local_id: r.bahan_local_id ?? r.bahan_baku_local_id ?? null,
+              }))
+            );
+            setBahanBaku(payload.bahan_baku ?? []);
+            if (!silent) {
+              setLoading(false);
+            }
+            return;
+          }
+
+          // 2. Fallback to direct Supabase reads (works when browser has an authenticated session)
+          const [
+            profileRes,
+            katRes,
+            menuRes,
+            addOnRes,
+            crossRefRes,
+            resepRes,
+            bahanRes,
+          ] = await Promise.all([
+            supabase
+              .from('profiles')
+              .select(
+                'id, nama_toko, tagline_toko, alamat_toko, telepon_toko, pajak_aktif, pajak_persen, service_aktif, service_persen'
+              )
+              .eq('id', storeId)
+              .maybeSingle(),
+            supabase.from('kategori').select('*').eq('user_id', storeId),
+            supabase
+              .from('menus')
+              .select('*')
+              .eq('user_id', storeId)
+              .order('nama', { ascending: true }),
+            supabase
+              .from('add_ons')
+              .select('*')
+              .eq('user_id', storeId)
+              .order('nama', { ascending: true }),
+            supabase
+              .from('menu_add_on_cross_ref')
+              .select('*')
+              .eq('user_id', storeId),
+            supabase.from('resep_menu').select('*').eq('user_id', storeId),
+            supabase
+              .from('bahan_baku')
+              .select('id, local_id, stok')
+              .eq('user_id', storeId),
+          ]);
+
+          const loadedCats = ((katRes.data as Kategori[]) ?? []).slice().sort(sortKategori);
+          const loadedMenus = ((menuRes.data as MenuItem[]) ?? [])
+            .filter((m) => isMenuAvailable(m))
+            .map((m) => normalizePublicMenu(m, loadedCats));
+
+          if (profileRes.data || !menuRes.error) {
+            if (!isMountedRef.current) return;
+            setStoreProfile((profileRes.data as Profile | null) ?? null);
+            setKategoriList(loadedCats);
+            setMenus(loadedMenus);
+            setAddOns(
+              ((addOnRes.data as AddOn[]) ?? []).filter((ao) => ao.aktif !== false)
+            );
+            setMenuAddOns((crossRefRes.data as MenuAddOnCrossRef[]) ?? []);
+            setResepMenu(
+              ((resepRes.data as ResepMenu[]) ?? []).map((r) => ({
+                ...r,
+                bahan_local_id: r.bahan_local_id ?? r.bahan_baku_local_id ?? null,
+              }))
+            );
+            setBahanBaku(
+              (bahanRes.data as Pick<BahanBaku, 'id' | 'local_id' | 'stok'>[]) ?? []
+            );
+            if (!silent) {
+              setLoading(false);
+            }
+            return;
+          }
+        }
+
+        if (silent) {
           return;
         }
+
+        // 3. Fallback to compact embedded snapshot (#c=...) when Private-Only RLS blocks anonymous reads
+        if (snapshotParam) {
+          const decoded = await decodeCatalogSnapshot(snapshotParam, storeId || 'public');
+          if (decoded && isMountedRef.current) {
+            setStoreProfile(decoded.profile);
+            setKategoriList(decoded.kategoriList);
+            setMenus(decoded.menus);
+            setAddOns(decoded.addOns);
+            setMenuAddOns(decoded.menuAddOns);
+            setResepMenu([]);
+            setBahanBaku([]);
+            setUsingSnapshotFallback(true);
+            setLoading(false);
+            return;
+          }
+        }
+
+        if (isMountedRef.current) {
+          setLoadError(
+            'Menu toko belum dapat diakses publik. Pastikan fungsi get_public_online_menu sudah dijalankan di Supabase atau gunakan tautan katalog lengkap dari Backoffice.'
+          );
+        }
+      } catch (err: unknown) {
+        if (silent) {
+          return;
+        }
+        if (snapshotParam) {
+          const decoded = await decodeCatalogSnapshot(snapshotParam, storeId || 'public');
+          if (decoded && isMountedRef.current) {
+            setStoreProfile(decoded.profile);
+            setKategoriList(decoded.kategoriList);
+            setMenus(decoded.menus);
+            setAddOns(decoded.addOns);
+            setMenuAddOns(decoded.menuAddOns);
+            setResepMenu([]);
+            setBahanBaku([]);
+            setUsingSnapshotFallback(true);
+            setLoading(false);
+            return;
+          }
+        }
+        if (isMountedRef.current) {
+          setLoadError(
+            getErrorMessage(err, 'Gagal memuat daftar menu toko dari server.')
+          );
+        }
+      } finally {
+        if (silent) {
+          silentRefreshInFlightRef.current = false;
+          if (silentRefreshQueuedRef.current && isMountedRef.current) {
+            silentRefreshQueuedRef.current = false;
+            void loadStoreMenuRef.current({ silent: true });
+          }
+        } else if (isMountedRef.current) {
+          setLoading(false);
+        }
       }
-      setLoadError(
-        getErrorMessage(err, 'Gagal memuat daftar menu toko dari server.')
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [storeId, snapshotParam]);
+    },
+    [storeId, snapshotParam]
+  );
+
+  loadStoreMenuRef.current = loadStoreMenu;
 
   useEffect(() => {
     if (initialData) return;
-    loadStoreMenu();
+    void loadStoreMenu();
   }, [initialData, loadStoreMenu]);
+
+  const resolvedOwnerId =
+    !loading && !loadError && !usingSnapshotFallback
+      ? (storeProfile?.id || storeId || '').trim()
+      : '';
+
+  // Langganan Supabase Realtime dengan debounce agar silent refresh efisien saat banyak perubahan stok sekaligus
+  useEffect(() => {
+    if (!resolvedOwnerId || resolvedOwnerId === 'public') return;
+
+    let disposed = false;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleSilentRefresh = () => {
+      if (disposed) return;
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+      }
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        if (!disposed) {
+          void loadStoreMenuRef.current({ silent: true });
+        }
+      }, REALTIME_REFRESH_DEBOUNCE_MS);
+    };
+
+    const channel = subscribeOnlineMenuRealtime(resolvedOwnerId, (event) => {
+      if (disposed) return;
+
+      if (event.table === 'menus') {
+        if (event.eventType === 'DELETE' && event.oldRecord?.id) {
+          const deletedId = String(event.oldRecord.id);
+          setMenus((prev) => prev.filter((m) => m.id !== deletedId));
+        } else if (event.newRecord?.id) {
+          const incoming = event.newRecord as unknown as MenuItem;
+          if (!isMenuAvailable(incoming)) {
+            setMenus((prev) => prev.filter((m) => m.id !== incoming.id));
+          } else {
+            setMenus((prev) => {
+              const exists = prev.some((m) => m.id === incoming.id);
+              if (!exists) return prev;
+              return prev.map((m) =>
+                m.id === incoming.id
+                  ? normalizePublicMenu({ ...m, ...incoming }, kategoriListRef.current)
+                  : m
+              );
+            });
+          }
+        }
+      }
+
+      scheduleSilentRefresh();
+    });
+
+    return () => {
+      disposed = true;
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      void supabase.removeChannel(channel);
+    };
+  }, [resolvedOwnerId]);
+
+  // Safety check keranjang & modal detail saat daftar menu/harga/stok bahan baku berubah real-time
+  useEffect(() => {
+    if (loading || usingSnapshotFallback) return;
+
+    const currentCart = cartRef.current;
+    let effectiveCart = currentCart;
+    let noticeToShow: string | null = null;
+
+    if (currentCart.length > 0) {
+      const { nextCart, changed, unavailableNames, outOfStockNames, adjustedNames } =
+        reconcileCartWithCatalog(
+          currentCart,
+          menus,
+          addOns,
+          resepMenu,
+          bahanBaku
+        );
+      if (changed) {
+        effectiveCart = nextCart;
+        setCart(nextCart);
+      }
+      if (unavailableNames.length > 0 && outOfStockNames.length === 0 && adjustedNames.length === 0) {
+        noticeToShow = `Menu ${unavailableNames.join(', ')} sedang tidak tersedia, keranjang telah disesuaikan`;
+      } else if (outOfStockNames.length > 0 && unavailableNames.length === 0 && adjustedNames.length === 0) {
+        noticeToShow = `Stok ${outOfStockNames.join(', ')} baru saja habis, keranjang telah disesuaikan`;
+      } else if (adjustedNames.length > 0 && unavailableNames.length === 0 && outOfStockNames.length === 0) {
+        noticeToShow = `Stok ${adjustedNames.join(', ')} berkurang, jumlah di keranjang telah disesuaikan`;
+      } else if (
+        unavailableNames.length > 0 ||
+        outOfStockNames.length > 0 ||
+        adjustedNames.length > 0
+      ) {
+        const affected = Array.from(
+          new Set([...unavailableNames, ...outOfStockNames, ...adjustedNames])
+        ).join(', ');
+        noticeToShow = `Ketersediaan ${affected} baru saja berubah, keranjang telah disesuaikan`;
+      }
+    }
+
+    const openDetail = detailMenuRef.current;
+    if (openDetail) {
+      const freshDetail = menus.find((m) => m.id === openDetail.id);
+      const detailAvail = freshDetail
+        ? computeMenuAvailability(freshDetail, resepMenu, bahanBaku)
+        : null;
+      if (!freshDetail || !isMenuAvailable(freshDetail) || !detailAvail?.isAvailableOnline) {
+        setDetailMenu(null);
+        if (!noticeToShow) {
+          noticeToShow =
+            !freshDetail || !isMenuAvailable(freshDetail)
+              ? `Menu ${openDetail.nama} sedang tidak tersedia, silakan pilih menu lain`
+              : `Stok ${openDetail.nama} baru saja habis, silakan pilih menu lain`;
+        }
+      } else {
+        const detailChanged =
+          freshDetail.nama !== openDetail.nama ||
+          Number(freshDetail.harga_jual ?? 0) !== Number(openDetail.harga_jual ?? 0) ||
+          Number(freshDetail.stok_langsung ?? 0) !== Number(openDetail.stok_langsung ?? 0);
+        if (detailChanged) {
+          setDetailMenu(freshDetail);
+        }
+        setDetailAddonIds((prevIds) => {
+          const activeIds = prevIds.filter((id) => addOns.some((ao) => ao.id === id));
+          return activeIds.length === prevIds.length ? prevIds : activeIds;
+        });
+        if (detailAvail.hasStockLimit) {
+          const maxAddable = getRemainingOnlineQuotaForMenu(
+            freshDetail,
+            effectiveCart,
+            resepMenu,
+            bahanBaku
+          );
+          if (maxAddable > 0) {
+            setDetailQty((q) => Math.min(q, maxAddable));
+          }
+        }
+      }
+    }
+
+    if (noticeToShow) {
+      showStockLimitNotice(noticeToShow);
+    }
+  }, [menus, addOns, resepMenu, bahanBaku, loading, usingSnapshotFallback, showStockLimitNotice]);
 
   const activeMenus = useMemo(
     () => menus.filter((m) => isMenuAvailable(m)),
@@ -1106,7 +1437,7 @@ export function OnlineMenuView({
               </p>
               <button
                 type="button"
-                onClick={loadStoreMenu}
+                onClick={() => void loadStoreMenu()}
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl"
               >
                 <RefreshCw className="w-3.5 h-3.5" />

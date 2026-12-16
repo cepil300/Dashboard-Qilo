@@ -1,4 +1,4 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type RealtimeChannel } from '@supabase/supabase-js';
 
 const FALLBACK_SUPABASE_URL = 'https://rlroqjbuhqgiifszoutz.supabase.co';
 const FALLBACK_SUPABASE_ANON_KEY =
@@ -28,14 +28,69 @@ export const APP_URL = 'https://dashboard.qilopos.web.id';
 export const SUPABASE_URL = resolveSafeSupabaseUrl(import.meta.env?.VITE_SUPABASE_URL);
 export const SUPABASE_ANON_KEY = resolveSafeAnonKey(import.meta.env?.VITE_SUPABASE_ANON_KEY);
 
-// Standard cloud pull/push client (tanpa Supabase Realtime listener/channel)
+// Cloud pull/push client with Realtime enabled for live Online Menu synchronization
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: {
     persistSession: true,
     autoRefreshToken: true,
     detectSessionInUrl: true,
   },
+  realtime: {
+    params: {
+      eventsPerSecond: 10,
+    },
+  },
 });
+
+export const ONLINE_MENU_REALTIME_TABLES = [
+  'menus',
+  'bahan_baku',
+  'kategori',
+  'add_ons',
+] as const;
+
+export interface OnlineMenuRealtimeEvent {
+  table: (typeof ONLINE_MENU_REALTIME_TABLES)[number];
+  eventType: 'INSERT' | 'UPDATE' | 'DELETE';
+  newRecord: Record<string, unknown> | null;
+  oldRecord: Record<string, unknown> | null;
+}
+
+export function subscribeOnlineMenuRealtime(
+  ownerId: string,
+  onTableChange: (event: OnlineMenuRealtimeEvent) => void
+): RealtimeChannel {
+  const cleanOwnerId = ownerId.trim();
+  let channel = supabase.channel(`online-menu-realtime:${cleanOwnerId}`);
+
+  for (const table of ONLINE_MENU_REALTIME_TABLES) {
+    channel = channel.on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table,
+        filter: `user_id=eq.${cleanOwnerId}`,
+      },
+      (payload) => {
+        onTableChange({
+          table,
+          eventType: payload.eventType,
+          newRecord:
+            payload.new && typeof payload.new === 'object'
+              ? (payload.new as Record<string, unknown>)
+              : null,
+          oldRecord:
+            payload.old && typeof payload.old === 'object'
+              ? (payload.old as Record<string, unknown>)
+              : null,
+        });
+      }
+    );
+  }
+
+  return channel.subscribe();
+}
 
 export function generateCloudId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -177,6 +232,7 @@ export interface MenuItem {
   stok_minimum?: number | null;
   min_stok?: number | null;
   aktif?: boolean | null;
+  is_active?: boolean | null;
   is_available?: boolean | null;
   updated_at: string | null;
 }
@@ -195,12 +251,29 @@ export function getMenuLowStockThreshold(
   return DEFAULT_RETAIL_LOW_STOCK_THRESHOLD;
 }
 
+function parseOptionalAvailabilityFlag(value: unknown): boolean | null {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') {
+    const norm = value.trim().toLowerCase();
+    if (['false', '0', 'no', 'off', 'nonaktif'].includes(norm)) return false;
+    if (['true', '1', 'yes', 'on', 'aktif'].includes(norm)) return true;
+  }
+  return null;
+}
+
 export function isMenuAvailable(
-  menu: Pick<MenuItem, 'is_available' | 'aktif'> | null | undefined
+  menu: Pick<MenuItem, 'is_available' | 'is_active' | 'aktif'> | null | undefined
 ): boolean {
   if (!menu) return false;
-  if (typeof menu.is_available === 'boolean') return menu.is_available;
-  return menu.aktif !== false;
+  const availableFlag = parseOptionalAvailabilityFlag(menu.is_available);
+  const activeFlag = parseOptionalAvailabilityFlag(menu.is_active);
+  const aktifFlag = parseOptionalAvailabilityFlag(menu.aktif);
+
+  if (availableFlag === false || activeFlag === false || aktifFlag === false) {
+    return false;
+  }
+  return true;
 }
 
 export const BAHAN_BAKU_CATEGORIES = [

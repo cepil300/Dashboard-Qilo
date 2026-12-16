@@ -554,6 +554,7 @@ export function MenuPage({
           is_produk_jadi: form.is_produk_jadi,
           stok_minimum: stokMinimum,
           is_available: form.is_available,
+          is_active: form.is_available,
           aktif: form.is_available,
           updated_at: nowIso,
         };
@@ -572,7 +573,7 @@ export function MenuPage({
           },
           userId,
           updatePayload,
-          { aliasOverrides: { is_available: 'aktif', stok_minimum: 'min_stok' } }
+          { aliasOverrides: { is_available: 'is_active', is_active: 'aktif', stok_minimum: 'min_stok' } }
         );
 
         targetId = String(updatedRow.id || form.id);
@@ -613,12 +614,13 @@ export function MenuPage({
             stok: stokLangsung,
             stok_minimum: stokMinimum,
             is_available: form.is_available,
+            is_active: form.is_available,
             aktif: form.is_available,
             updated_at: nowIso,
           },
           {
             returning: true,
-            aliasOverrides: { is_available: 'aktif', stok_minimum: 'min_stok' },
+            aliasOverrides: { is_available: 'is_active', is_active: 'aktif', stok_minimum: 'min_stok' },
           }
         );
         if (insertedRows[0]?.id) {
@@ -747,10 +749,11 @@ export function MenuPage({
         userId,
         {
           is_available: nextAvailable,
+          is_active: nextAvailable,
           aktif: nextAvailable,
           updated_at: new Date().toISOString(),
         },
-        { aliasOverrides: { is_available: 'aktif' } }
+        { aliasOverrides: { is_available: 'is_active', is_active: 'aktif' } }
       );
       await onRefresh();
       onNotify(
