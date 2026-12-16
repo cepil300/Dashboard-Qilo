@@ -111,7 +111,7 @@ export function OnlineMenuPage({
     let active = true;
     encodeCatalogSnapshot({
       profile,
-      theme: selectedTheme,
+      includeTheme: false,
       kategoriList,
       menus,
       addOns,
@@ -128,7 +128,22 @@ export function OnlineMenuPage({
     return () => {
       active = false;
     };
-  }, [profile, selectedTheme, kategoriList, menus, addOns, menuAddOns, resepMenu, bahanBaku]);
+  }, [
+    profile?.nama_toko,
+    profile?.tagline_toko,
+    profile?.alamat_toko,
+    profile?.telepon_toko,
+    profile?.pajak_aktif,
+    profile?.pajak_persen,
+    profile?.service_aktif,
+    profile?.service_persen,
+    kategoriList,
+    menus,
+    addOns,
+    menuAddOns,
+    resepMenu,
+    bahanBaku,
+  ]);
 
   const onlineMenuUrl = useMemo(() => {
     const origin =
@@ -140,14 +155,11 @@ export function OnlineMenuPage({
     if (cleanTable) {
       url.searchParams.set('meja', cleanTable);
     }
-    if (selectedTheme !== 'clean') {
-      url.searchParams.set('tema', selectedTheme);
-    }
     if (snapshotHash && snapshotHash.length <= 2400) {
       url.hash = `c=${snapshotHash}`;
     }
     return url.toString();
-  }, [userId, cleanTable, selectedTheme, snapshotHash]);
+  }, [userId, cleanTable, snapshotHash]);
 
   useEffect(() => {
     let active = true;
@@ -499,7 +511,7 @@ export function OnlineMenuPage({
                     Tema Tampilan Menu Online
                   </h2>
                   <p className="text-xs text-[#475569] mt-0.5">
-                    Pilih gaya visual halaman menu digital pelanggan. Tautan, QR Code, dan pratinjau langsung mengikuti tema aktif.
+                    Pilih gaya visual halaman menu digital pelanggan. Tema otomatis diterapkan pada tampilan customer tanpa mengubah QR Code atau tautan meja.
                   </p>
                 </div>
               </div>

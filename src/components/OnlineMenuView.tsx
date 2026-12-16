@@ -490,7 +490,25 @@ export function OnlineMenuView({
               bahan_baku?: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[];
             };
             const cats = (payload.kategori ?? []).slice().sort(sortKategori);
-            setStoreProfile(payload.profile ?? null);
+            let resolvedRpcProfile = payload.profile ?? null;
+            if (resolvedRpcProfile && !resolvedRpcProfile.online_menu_theme) {
+              try {
+                const { data: themeRow } = await supabase
+                  .from('profiles')
+                  .select('online_menu_theme')
+                  .eq('id', storeId)
+                  .maybeSingle();
+                const remoteTheme = (themeRow as { online_menu_theme?: OnlineMenuTheme | null } | null)
+                  ?.online_menu_theme;
+                if (remoteTheme && isMountedRef.current) {
+                  resolvedRpcProfile = { ...resolvedRpcProfile, online_menu_theme: remoteTheme };
+                }
+              } catch {
+                // Abaikan jika tabel profiles dibatasi RLS
+              }
+            }
+            if (!isMountedRef.current) return;
+            setStoreProfile(resolvedRpcProfile);
             setKategoriList(cats);
             setMenus(
               (payload.menus ?? [])
@@ -678,6 +696,15 @@ export function OnlineMenuView({
 
     const channel = subscribeOnlineMenuRealtime(resolvedOwnerId, (event) => {
       if (disposed) return;
+
+      if (event.table === 'profiles' && event.newRecord) {
+        setStoreProfile((prev) =>
+          prev
+            ? { ...prev, ...(event.newRecord as Partial<Profile>) }
+            : (event.newRecord as unknown as Profile)
+        );
+        return;
+      }
 
       if (event.table === 'menus') {
         if (event.eventType === 'DELETE' && event.oldRecord?.id) {

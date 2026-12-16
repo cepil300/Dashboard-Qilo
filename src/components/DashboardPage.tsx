@@ -85,7 +85,7 @@ import { SearchDropdown, type SearchDropdownOption } from './SearchDropdown';
 type TimeRange = 'today' | 'yesterday' | '7d' | '30d' | 'month' | 'all' | 'custom';
 type PaymentFilter = 'ALL' | 'Tunai' | 'QRIS' | 'Transfer';
 type DashboardSubTab = 'ringkasan' | 'produk' | 'pengeluaran' | 'operasional' | 'transaksi';
-type ProductSortBy = 'qty' | 'omzet';
+type ProductSortBy = 'qty' | 'qty_asc' | 'profit' | 'profit_asc' | 'omzet';
 
 interface DashboardPageProps {
   userId?: string;
@@ -950,11 +950,13 @@ export function DashboardPage({
           p.nama.toLowerCase().includes(q) ||
           p.kategori.toLowerCase().includes(q)
       )
-      .sort((a, b) =>
-        productSortBy === 'qty'
-          ? b.qty - a.qty || b.omzet - a.omzet
-          : b.omzet - a.omzet || b.qty - a.qty
-      );
+      .sort((a, b) => {
+        if (productSortBy === 'qty') return b.qty - a.qty || b.omzet - a.omzet;
+        if (productSortBy === 'qty_asc') return a.qty - b.qty || a.omzet - b.omzet;
+        if (productSortBy === 'profit') return b.profit - a.profit || b.omzet - a.omzet;
+        if (productSortBy === 'profit_asc') return a.profit - b.profit || a.omzet - b.omzet;
+        return b.omzet - a.omzet || b.qty - a.qty;
+      });
 
     const catMap = new Map<
       string,
@@ -3028,31 +3030,20 @@ export function DashboardPage({
                   )}
                 </div>
 
-                <div className="inline-flex items-center rounded-xl bg-[#F4F8FB] border border-[#CBD9E6] p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setProductSortBy('qty')}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg transition-colors ${
-                      productSortBy === 'qty'
-                        ? 'bg-white text-[#0077AD] shadow-xs'
-                        : 'text-[#64748B] hover:text-[#0F172A]'
-                    }`}
+                <div className="inline-flex items-center gap-1.5 rounded-xl bg-[#F4F8FB] border border-[#CBD9E6] px-2.5 py-1">
+                  <ArrowDownUp className="w-3.5 h-3.5 text-[#0077AD] shrink-0" />
+                  <select
+                    value={productSortBy}
+                    onChange={(e) => setProductSortBy(e.target.value as ProductSortBy)}
+                    aria-label="Urutkan tabel menu"
+                    className="bg-transparent text-xs font-semibold text-[#0F172A] focus:outline-none py-0.5 pr-1 cursor-pointer"
                   >
-                    <ArrowDownUp className="w-3 h-3" />
-                    Qty Terjual
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setProductSortBy('omzet')}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg transition-colors ${
-                      productSortBy === 'omzet'
-                        ? 'bg-white text-[#0077AD] shadow-xs'
-                        : 'text-[#64748B] hover:text-[#0F172A]'
-                    }`}
-                  >
-                    <ArrowDownUp className="w-3 h-3" />
-                    Omzet Tertinggi
-                  </button>
+                    <option value="qty">Terlaris → Paling Tidak Laris</option>
+                    <option value="qty_asc">Paling Tidak Laris → Terlaris</option>
+                    <option value="profit">Profit Terbanyak → Paling Sedikit</option>
+                    <option value="profit_asc">Profit Paling Sedikit → Terbanyak</option>
+                    <option value="omzet">Omzet Tertinggi</option>
+                  </select>
                 </div>
 
                 <button

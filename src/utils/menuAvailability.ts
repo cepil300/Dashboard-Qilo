@@ -582,6 +582,7 @@ function base64UrlToBytes(str: string): Uint8Array {
 export async function encodeCatalogSnapshot(input: {
   profile: Profile | null;
   theme?: OnlineMenuTheme;
+  includeTheme?: boolean;
   kategoriList: Kategori[];
   menus: MenuItem[];
   addOns: AddOn[];
@@ -635,9 +636,10 @@ export async function encodeCatalogSnapshot(input: {
     return tuple;
   });
 
-  const resolvedTheme = normalizeOnlineMenuTheme(
-    input.theme ?? input.profile?.online_menu_theme
-  );
+  const shouldIncludeTheme = input.includeTheme === true || input.theme !== undefined;
+  const resolvedTheme = shouldIncludeTheme
+    ? normalizeOnlineMenuTheme(input.theme ?? input.profile?.online_menu_theme)
+    : null;
 
   const payload: CompactCatalogPayload = {
     v: 2,
@@ -817,7 +819,8 @@ BEGIN
     'pajak_aktif', COALESCE(p.pajak_aktif, false),
     'pajak_persen', COALESCE(p.pajak_persen, 0),
     'service_aktif', COALESCE(p.service_aktif, false),
-    'service_persen', COALESCE(p.service_persen, 0)
+    'service_persen', COALESCE(p.service_persen, 0),
+    'online_menu_theme', COALESCE(p.online_menu_theme, 'clean')
   )
   INTO v_profile
   FROM public.profiles p

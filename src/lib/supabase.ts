@@ -50,7 +50,7 @@ export const ONLINE_MENU_REALTIME_TABLES = [
 ] as const;
 
 export interface OnlineMenuRealtimeEvent {
-  table: (typeof ONLINE_MENU_REALTIME_TABLES)[number];
+  table: (typeof ONLINE_MENU_REALTIME_TABLES)[number] | 'profiles';
   eventType: 'INSERT' | 'UPDATE' | 'DELETE';
   newRecord: Record<string, unknown> | null;
   oldRecord: Record<string, unknown> | null;
@@ -88,6 +88,30 @@ export function subscribeOnlineMenuRealtime(
       }
     );
   }
+
+  channel = channel.on(
+    'postgres_changes',
+    {
+      event: 'UPDATE',
+      schema: 'public',
+      table: 'profiles',
+      filter: `id=eq.${cleanOwnerId}`,
+    },
+    (payload) => {
+      onTableChange({
+        table: 'profiles',
+        eventType: payload.eventType,
+        newRecord:
+          payload.new && typeof payload.new === 'object'
+            ? (payload.new as Record<string, unknown>)
+            : null,
+        oldRecord:
+          payload.old && typeof payload.old === 'object'
+            ? (payload.old as Record<string, unknown>)
+            : null,
+      });
+    }
+  );
 
   return channel.subscribe();
 }
